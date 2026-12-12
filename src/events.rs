@@ -23,40 +23,112 @@ pub struct KeyboardDef {
     pub name: &'static str,
     pub vendor_id: u16,
     pub product_id: u16,
-    pub interface: u8,
+    /// USB interface of the HID++ hidraw node, or `None` where there is no
+    /// such interface to check (a keyboard paired to a receiver).
+    pub interface: Option<u8>,
+    /// HID++ device indices to try, in order, until one answers a ping.
+    pub device_indices: &'static [u8],
+    /// The G-key and full-keyboard colour commands use feature indices that
+    /// were only ever checked on a G815, so other models skip them rather
+    /// than write to a feature that may be something else.
+    pub rgb: bool,
     pub num_gkeys: u8,
     pub num_mkeys: u8,
 }
 
-/// G815 keyboard definition
-pub const G815: KeyboardDef = KeyboardDef {
-    name: "Logitech G815",
-    vendor_id: 0x046d,
-    product_id: 0xc33f,
-    interface: 1,
-    num_gkeys: 5,
-    num_mkeys: 3,
-};
+/// HID++ 2.0 addressing of the connected keyboard: device index and feature indices.
+///
+/// The firmware assigns each feature an index, and the indices differ
+/// between models (a G815 uses 0x0a for G-keys, a G915 behind a receiver
+/// reported 0x11). `Device::open` looks them up with root.getFeatureIndex.
+/// `None` means the keyboard does not have the feature, or the lookup has
+/// not run yet; no report is ever matched against it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hidpp {
+    /// Byte 1 of every report: 0xff when the keyboard is on the other end of
+    /// the hidraw node, or its pairing slot behind a receiver.
+    pub device: u8,
+    pub gkeys: Option<u8>,
+    pub mkeys: Option<u8>,
+    pub mr: Option<u8>,
+}
+
+/// HID++ device index for a keyboard addressed directly (wired).
+pub const DIRECT_INDEX: u8 = 0xff;
+
+impl Default for Hidpp {
+    fn default() -> Self {
+        Self { device: DIRECT_INDEX, gkeys: None, mkeys: None, mr: None }
+    }
+}
+
+impl Hidpp {
+    /// The indices a G815 reports, which this daemon was first written against.
+    #[cfg(test)]
+    pub const G815: Self =
+        Self { device: DIRECT_INDEX, gkeys: Some(0x0a), mkeys: Some(0x0b), mr: Some(0x0c) };
+}
+
+/// Supported keyboards, first match wins. Only the G815 has been tested; the
+/// G915 entries come from a user's report (issue #1) and are experimental.
+pub const KEYBOARDS: &[KeyboardDef] = &[
+    KeyboardDef {
+        name: "Logitech G815",
+        vendor_id: 0x046d,
+        product_id: 0xc33f,
+        interface: Some(1),
+        device_indices: &[DIRECT_INDEX],
+        rgb: true,
+        num_gkeys: 5,
+        num_mkeys: 3,
+    },
+    // Assumes the same interface layout as the G815: unconfirmed.
+    KeyboardDef {
+        name: "Logitech G915 (wired)",
+        vendor_id: 0x046d,
+        product_id: 0xc33e,
+        interface: Some(1),
+        device_indices: &[DIRECT_INDEX],
+        rgb: false,
+        num_gkeys: 5,
+        num_mkeys: 3,
+    },
+    // The paired keyboard's own hidraw node (driver logitech-hidpp-device),
+    // not the receiver's 046d:c547. The slot is probed because it depends on
+    // pairing order; the reporter's was 1.
+    KeyboardDef {
+        name: "Logitech G915 (Lightspeed receiver)",
+        vendor_id: 0x046d,
+        product_id: 0x407c,
+        interface: None,
+        device_indices: &[1, 2, 3, 4, 5, 6],
+        rgb: false,
+        num_gkeys: 5,
+        num_mkeys: 3,
+    },
+];
 
 /// Parse a 20-byte HID report into an Event
 ///
-/// G815 report format:
+/// Report format, with the feature index at byte 2 taken from `hidpp`
+/// (the values shown are a G815's):
 /// - G-keys: [0x11, 0xff, 0x0a, 0x00, bitmask, ...]
 /// - M-keys: [0x11, 0xff, 0x0b, 0x00, bitmask, ...]
 /// - MR key: [0x11, 0xff, 0x0c, 0x00, bitmask, ...]
-pub fn parse_report(data: &[u8]) -> Option<Event> {
+pub fn parse_report(data: &[u8], hidpp: &Hidpp) -> Option<Event> {
     if data.len() < 5 {
         return None;
     }
 
-    // Check for Logitech vendor prefix
-    if data[0] != 0x11 || data[1] != 0xff {
+    // Check for Logitech vendor prefix and our own device index
+    if data[0] != 0x11 || data[1] != hidpp.device {
         return None;
     }
 
-    match data[2] {
+    // Feature indices not yet looked up (or absent) are None, which never equals Some(data[2])
+    match Some(data[2]) {
         // G-keys
-        0x0a => {
+        i if i == hidpp.gkeys => {
             let mask = data[4];
             match mask {
                 0x01 => Some(Event::GKey(1)),
@@ -69,7 +141,7 @@ pub fn parse_report(data: &[u8]) -> Option<Event> {
             }
         }
         // M-keys (profile select)
-        0x0b => {
+        i if i == hidpp.mkeys => {
             let mask = data[4];
             match mask {
                 0x01 => Some(Event::MKey(1)),
@@ -80,7 +152,7 @@ pub fn parse_report(data: &[u8]) -> Option<Event> {
             }
         }
         // MR key (record)
-        0x0c => {
+        i if i == hidpp.mr => {
             let mask = data[4];
             match mask {
                 0x01 => Some(Event::MRKey),
@@ -94,13 +166,13 @@ pub fn parse_report(data: &[u8]) -> Option<Event> {
 
 /// LED control command for setting active profile indicator
 /// Returns a 20-byte HID report (from g810-led project)
-/// Command: [0x11, 0xff, 0x0b, 0x1c, mask]
+/// Command: [0x11, 0xff, <MKEYS index>, 0x1c, mask]
 /// where mask is 0x01=M1, 0x02=M2, 0x04=M3
-pub fn led_command(profile: u8) -> [u8; 20] {
+pub fn led_command(profile: u8, mkeys_idx: u8) -> [u8; 20] {
     let mut cmd = [0u8; 20];
     cmd[0] = 0x11;
     cmd[1] = 0xff;
-    cmd[2] = 0x0b; // MN key command
+    cmd[2] = mkeys_idx; // MN key command
     cmd[3] = 0x1c; // LED set subcommand (was incorrectly 0x1a)
     cmd[4] = 1 << (profile.saturating_sub(1)); // Bitmask for M1/M2/M3
     cmd
@@ -108,13 +180,13 @@ pub fn led_command(profile: u8) -> [u8; 20] {
 
 /// MR (Memory Record) key LED control command
 /// Returns a 20-byte HID report
-/// Command: [0x11, 0xff, 0x0c, 0x0c, value]
+/// Command: [0x11, 0xff, <MR index>, 0x0c, value]
 /// where value is 0x00=off, 0x01=on
-pub fn mr_led_command(on: bool) -> [u8; 20] {
+pub fn mr_led_command(on: bool, mr_idx: u8) -> [u8; 20] {
     let mut cmd = [0u8; 20];
     cmd[0] = 0x11;
     cmd[1] = 0xff;
-    cmd[2] = 0x0c;
+    cmd[2] = mr_idx;
     cmd[3] = 0x0c;
     cmd[4] = if on { 0x01 } else { 0x00 };
     cmd
@@ -269,28 +341,72 @@ mod tests {
 
     #[test]
     fn test_parse_gkeys() {
+        let f = Hidpp::G815;
         let g1 = [0x11, 0xff, 0x0a, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        assert_eq!(parse_report(&g1), Some(Event::GKey(1)));
+        assert_eq!(parse_report(&g1, &f), Some(Event::GKey(1)));
 
         let g5 = [0x11, 0xff, 0x0a, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        assert_eq!(parse_report(&g5), Some(Event::GKey(5)));
+        assert_eq!(parse_report(&g5, &f), Some(Event::GKey(5)));
 
         let release = [0x11, 0xff, 0x0a, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        assert_eq!(parse_report(&release), Some(Event::GKeyRelease));
+        assert_eq!(parse_report(&release, &f), Some(Event::GKeyRelease));
     }
 
     #[test]
     fn test_parse_mkeys() {
+        let f = Hidpp::G815;
         let m1 = [0x11, 0xff, 0x0b, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        assert_eq!(parse_report(&m1), Some(Event::MKey(1)));
+        assert_eq!(parse_report(&m1, &f), Some(Event::MKey(1)));
 
         let m3 = [0x11, 0xff, 0x0b, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        assert_eq!(parse_report(&m3), Some(Event::MKey(3)));
+        assert_eq!(parse_report(&m3, &f), Some(Event::MKey(3)));
     }
 
     #[test]
     fn test_parse_mr() {
+        let f = Hidpp::G815;
         let mr = [0x11, 0xff, 0x0c, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        assert_eq!(parse_report(&mr), Some(Event::MRKey));
+        assert_eq!(parse_report(&mr, &f), Some(Event::MRKey));
+    }
+
+    #[test]
+    fn parsing_follows_the_keyboards_own_indices() {
+        // A G915 behind a receiver reported 0x11/0x12/0x13 (issue #1)
+        let f = Hidpp { device: DIRECT_INDEX, gkeys: Some(0x11), mkeys: Some(0x12), mr: Some(0x13) };
+        let report = |idx: u8, mask: u8| {
+            let mut r = [0u8; 20];
+            r[..5].copy_from_slice(&[0x11, 0xff, idx, 0x00, mask]);
+            r
+        };
+        assert_eq!(parse_report(&report(0x11, 0x01), &f), Some(Event::GKey(1)));
+        assert_eq!(parse_report(&report(0x12, 0x02), &f), Some(Event::MKey(2)));
+        assert_eq!(parse_report(&report(0x13, 0x01), &f), Some(Event::MRKey));
+        // The G815 indices mean nothing on this keyboard
+        assert_eq!(parse_report(&report(0x0a, 0x01), &f), None);
+    }
+
+    #[test]
+    fn reports_for_another_device_index_are_ignored() {
+        let f = Hidpp { device: 0x01, ..Hidpp::G815 };
+        let mut r = [0x11, 0x01, 0x0a, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(parse_report(&r, &f), Some(Event::GKey(1)));
+        r[1] = 0xff;
+        assert_eq!(parse_report(&r, &f), None);
+    }
+
+    #[test]
+    fn nothing_matches_before_the_indices_are_known() {
+        // Index 0 is the HID++ root feature; replies to our own lookups use it
+        let f = Hidpp::default();
+        for idx in [0x00, 0x0a, 0x0b, 0x0c] {
+            let r = [0x11, 0xff, idx, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            assert_eq!(parse_report(&r, &f), None);
+        }
+    }
+
+    #[test]
+    fn led_commands_use_the_given_index() {
+        assert_eq!(led_command(2, 0x12)[2], 0x12);
+        assert_eq!(mr_led_command(true, 0x13)[2], 0x13);
     }
 }

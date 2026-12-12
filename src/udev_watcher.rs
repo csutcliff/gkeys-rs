@@ -12,7 +12,7 @@ use std::thread;
 use anyhow::{Context, Result};
 use udev::{EventType, MonitorBuilder};
 
-use crate::events::G815;
+use crate::events::KEYBOARDS;
 
 pub struct UdevWatcher {
     wake_rx: OwnedFd,
@@ -93,8 +93,11 @@ fn run_watcher(tx_fd: OwnedFd) -> Result<()> {
     // Convert OwnedFd into a File that now owns the fd (no double-close).
     let mut tx = unsafe { std::fs::File::from_raw_fd(tx_fd.into_raw_fd()) };
 
-    let target_vendor = format!("{:04x}", G815.vendor_id);
-    let target_product = format!("{:04x}", G815.product_id);
+    // Any supported keyboard's remove event wakes the main loop
+    let targets: Vec<(String, String)> = KEYBOARDS
+        .iter()
+        .map(|k| (format!("{:04x}", k.vendor_id), format!("{:04x}", k.product_id)))
+        .collect();
 
     // `udev::MonitorSocket::iter()` is NON-blocking: it drains pending events
     // and then returns None. Relying on the iterator alone would make this
@@ -121,7 +124,7 @@ fn run_watcher(tx_fd: OwnedFd) -> Result<()> {
             if event.event_type() != EventType::Remove {
                 continue;
             }
-            if !event_matches_g815(&event, &target_vendor, &target_product) {
+            if !targets.iter().any(|(vendor, product)| event_matches_keyboard(&event, vendor, product)) {
                 continue;
             }
 
@@ -135,7 +138,7 @@ fn run_watcher(tx_fd: OwnedFd) -> Result<()> {
     }
 }
 
-fn event_matches_g815(event: &udev::Event, vendor: &str, product: &str) -> bool {
+fn event_matches_keyboard(event: &udev::Event, vendor: &str, product: &str) -> bool {
     // The HID_ID attribute on the parent HID device is "BUS:VVVV:PPPP" (hex,
     // uppercase, zero-padded to 4). On a remove event the device may already
     // be gone from sysfs, so we also check the hidraw's own device path which

@@ -149,7 +149,7 @@ fn main() -> Result<()> {
         };
 
         // Create LED controller for this device
-        let led_ctrl = match LedController::new(device.path().clone()) {
+        let led_ctrl = match LedController::new(device.path().clone(), device.hidpp(), device.def().rgb) {
             Ok(ctrl) => ctrl,
             Err(e) => {
                 log::error!("Failed to create LED controller: {}", e);

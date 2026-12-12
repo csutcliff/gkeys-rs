@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 
-use crate::events::{parse_report, Event, G815};
+use crate::events::{parse_report, Event, Hidpp, KeyboardDef, KEYBOARDS};
 
 /// How long to wait for a HID++ response before retrying
 const HIDPP_RESPONSE_TIMEOUT: Duration = Duration::from_millis(200);
@@ -24,6 +24,8 @@ const INIT_MAX_ATTEMPTS: u32 = 3;
 pub struct Device {
     file: File,
     path: PathBuf,
+    /// Which entry of `KEYBOARDS` this is
+    def: &'static KeyboardDef,
     /// Optional external fd (e.g. udev watcher pipe) that breaks blocking
     /// reads when it becomes readable, signalling a disconnect.
     wake_fd: Option<std::os::fd::RawFd>,
@@ -31,21 +33,26 @@ pub struct Device {
     /// blocking reads when a control request has been queued. Unlike
     /// `wake_fd`, this does not signal a disconnect.
     control_fd: Option<std::os::fd::RawFd>,
+    /// Feature indices looked up by `initialize_gkeys`
+    hidpp: Hidpp,
 }
 
 impl Device {
-    /// Open the G815 keyboard hidraw device
+    /// Open the hidraw device of the first supported keyboard found
     pub fn open(wake_fd: Option<std::os::fd::RawFd>, control_fd: Option<std::os::fd::RawFd>) -> Result<Self> {
-        let path = find_hidraw_device()?;
+        let (path, def) = find_hidraw_device()?;
         // Open with read+write for both receiving events and sending commands
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(&path)
             .with_context(|| format!("Failed to open {}", path.display()))?;
-        log::info!("Opened device: {}", path.display());
+        log::info!("Opened device: {} ({})", path.display(), def.name);
+        if !def.rgb {
+            log::info!("{}: G-key and keyboard colour commands are not sent (layout not verified)", def.name);
+        }
 
-        let mut dev = Self { file, path, wake_fd, control_fd };
+        let mut dev = Self { file, path, def, wake_fd, control_fd, hidpp: Hidpp::default() };
 
         // Retry the full init sequence. On a KVM-mediated reconnect the
         // keyboard firmware is sometimes not yet responsive to HID++, and
@@ -109,6 +116,20 @@ impl Device {
             bail!("GKEYS feature not found - keyboard won't deliver G-key events");
         }
         log::debug!("GKEYS feature at index 0x{:02x}", gkeys_idx);
+
+        // The M-key and MR events and LEDs live on their own hidpp, whose
+        // indices also differ between models (MKEYS 0x8020, MR 0x8030).
+        let mkeys = self.optional_feature_index(0x8020).context("querying MKEYS feature index")?;
+        let mr = self.optional_feature_index(0x8030).context("querying MR feature index")?;
+        self.hidpp = Hidpp { gkeys: Some(gkeys_idx), mkeys, mr, ..self.hidpp };
+        log::info!(
+            "HID++ device index 0x{:02x}, feature indices: GKEYS 0x{:02x}, MKEYS {}, MR {}",
+            self.hidpp.device,
+            gkeys_idx,
+            fmt_index(mkeys),
+            fmt_index(mr)
+        );
+
         // Enable G-key diversion so G-key presses generate HID++ vendor
         // reports instead of their default onboard behavior.
         self.hidpp_call(gkeys_idx, 0x20, &[0x01, 0x00])
@@ -120,26 +141,32 @@ impl Device {
     }
 
     /// Poll the root feature (index 0, function getProtocolVersion = 0x10)
-    /// until it answers, confirming the firmware is awake.
+    /// until it answers, confirming the firmware is awake. Each round tries
+    /// the keyboard's candidate device indices in order, and the one that
+    /// answers is kept in `self.hidpp.device` for every later request.
     fn wait_for_hidpp_ready(&mut self) -> Result<()> {
         let deadline = Instant::now() + HIDPP_READY_TIMEOUT;
         let mut attempts = 0u32;
         loop {
             attempts += 1;
-            match self.hidpp_call(0x00, 0x10, &[0x00, 0x00, 0x00]) {
-                Ok(_) => {
-                    if attempts > 1 {
-                        log::debug!("HID++ ready after {} ping(s)", attempts);
+            let mut last_err = None;
+            for &index in self.def.device_indices {
+                self.hidpp.device = index;
+                match self.hidpp_call(0x00, 0x10, &[0x00, 0x00, 0x00]) {
+                    Ok(_) => {
+                        if attempts > 1 {
+                            log::debug!("HID++ ready after {} ping(s)", attempts);
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
-                }
-                Err(e) => {
-                    if Instant::now() >= deadline {
-                        return Err(e).context("keyboard firmware never responded to HID++ ping");
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
+                    Err(e) => last_err = Some(e),
                 }
             }
+            if Instant::now() >= deadline {
+                return Err(last_err.unwrap_or_else(|| anyhow!("no HID++ device index to try")))
+                    .context("keyboard firmware never responded to HID++ ping");
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -150,6 +177,11 @@ impl Device {
         let lo = feature_id as u8;
         let resp = self.hidpp_call(0x00, 0x00, &[hi, lo])?;
         Ok(resp[4])
+    }
+
+    /// Like `query_feature_index`, but `None` when the feature isn't supported.
+    fn optional_feature_index(&mut self, feature_id: u16) -> Result<Option<u8>> {
+        Ok(Some(self.query_feature_index(feature_id)?).filter(|&idx| idx != 0))
     }
 
     /// Send a HID++ 2.0 short request and return the matching response.
@@ -163,7 +195,7 @@ impl Device {
 
         let mut cmd = [0u8; 20];
         cmd[0] = 0x11;
-        cmd[1] = 0xff;
+        cmd[1] = self.hidpp.device;
         cmd[2] = feature_idx;
         cmd[3] = function;
         let n = params.len().min(16);
@@ -187,12 +219,13 @@ impl Device {
             // HID++ 2.0 error: header 0x11 0xff then feature_idx=0xff, the
             // original feature is in resp[3]'s high nibble... We're
             // conservative: require our feature+function to match exactly.
-            if resp[0] == 0x11 && resp[1] == 0xff && resp[2] == feature_idx && resp[3] == function {
+            let dev_idx = self.hidpp.device;
+            if resp[0] == 0x11 && resp[1] == dev_idx && resp[2] == feature_idx && resp[3] == function {
                 return Ok(resp);
             }
             // Error report echoing back our request: feature_idx=0x8f means
             // "error response" in HID++ 2.0. Surface as an error.
-            if resp[0] == 0x11 && resp[1] == 0xff && resp[2] == 0x8f
+            if resp[0] == 0x11 && resp[1] == dev_idx && resp[2] == 0x8f
                 && resp[3] == feature_idx && resp[4] == function
             {
                 bail!(
@@ -209,6 +242,16 @@ impl Device {
     /// Get the device path
     pub fn path(&self) -> &PathBuf {
         &self.path
+    }
+
+    /// Device and feature indices found at init, for the LED controller
+    pub fn hidpp(&self) -> Hidpp {
+        self.hidpp
+    }
+
+    /// Which supported keyboard this is
+    pub fn def(&self) -> &'static KeyboardDef {
+        self.def
     }
 
     /// Drain any buffered HID reports from the device
@@ -273,7 +316,7 @@ impl Device {
         if !poll_read(self.file.as_raw_fd(), self.wake_fd, self.control_fd, &mut buf, Duration::MAX)? {
             return Ok(None);
         }
-        Ok(parse_report(&buf))
+        Ok(parse_report(&buf, &self.hidpp))
     }
 
     /// Read and parse a HID event with specified timeout
@@ -282,9 +325,13 @@ impl Device {
         if !poll_read(self.file.as_raw_fd(), self.wake_fd, self.control_fd, &mut buf, timeout)? {
             return Ok(None);
         }
-        Ok(parse_report(&buf))
+        Ok(parse_report(&buf, &self.hidpp))
     }
 
+}
+
+fn fmt_index(idx: Option<u8>) -> String {
+    idx.map_or("absent".to_string(), |i| format!("0x{:02x}", i))
 }
 
 /// Poll the device fd (and optional wake/control fds) for readability, then
@@ -380,45 +427,45 @@ fn poll_read(
     Ok(true)
 }
 
-/// Find the hidraw device for the G815 keyboard interface 1
-fn find_hidraw_device() -> Result<PathBuf> {
-    let target_vendor = format!("{:04X}", G815.vendor_id).to_uppercase();
-    let target_product = format!("{:04X}", G815.product_id).to_uppercase();
-
+/// Find the hidraw node of the first supported keyboard that is connected,
+/// checking the USB interface where its definition names one.
+fn find_hidraw_device() -> Result<(PathBuf, &'static KeyboardDef)> {
     for entry in read_dir("/sys/class/hidraw")? {
         let entry = entry?;
         let hidraw_name = entry.file_name();
         let device_path = entry.path().join("device");
 
-        // Read uevent to get HID_ID
-        let uevent_path = device_path.join("uevent");
-        if let Ok(uevent) = read_to_string(&uevent_path) {
-            // Look for HID_ID=0003:0000046D:0000C33F
-            for line in uevent.lines() {
-                if line.starts_with("HID_ID=") {
-                    let parts: Vec<&str> = line.split(':').collect();
-                    if parts.len() >= 3 {
-                        let vendor = parts[1].trim_start_matches("0000");
-                        let product = parts[2].trim_start_matches("0000");
-                        if vendor == target_vendor && product == target_product {
-                            // Check if this is interface 1 by looking at full device path
-                            let real_path = std::fs::canonicalize(&device_path)?;
-                            let path_str = real_path.to_string_lossy();
-                            // Interface 1 has :1.1/ in the path
-                            if path_str.contains(":1.1/") {
-                                return Ok(PathBuf::from(format!(
-                                    "/dev/{}",
-                                    hidraw_name.to_string_lossy()
-                                )));
-                            }
-                        }
+        // Read uevent to get HID_ID, e.g. HID_ID=0003:0000046D:0000C33F
+        let Ok(uevent) = read_to_string(device_path.join("uevent")) else { continue };
+        for line in uevent.lines() {
+            let Some(id) = line.strip_prefix("HID_ID=") else { continue };
+            let parts: Vec<&str> = id.split(':').collect();
+            if parts.len() < 3 {
+                continue;
+            }
+            let (Ok(vendor), Ok(product)) =
+                (u32::from_str_radix(parts[1], 16), u32::from_str_radix(parts[2], 16))
+            else {
+                continue;
+            };
+            for def in KEYBOARDS {
+                if vendor != def.vendor_id as u32 || product != def.product_id as u32 {
+                    continue;
+                }
+                // Interface 1 has :1.1/ in the full device path
+                if let Some(n) = def.interface {
+                    let real_path = std::fs::canonicalize(&device_path)?;
+                    if !real_path.to_string_lossy().contains(&format!(":1.{}/", n)) {
+                        continue;
                     }
                 }
+                return Ok((PathBuf::from(format!("/dev/{}", hidraw_name.to_string_lossy())), def));
             }
         }
     }
 
     Err(anyhow!(
-        "G815 interface 1 not found. Is the keyboard connected and not claimed by another program?"
+        "No supported keyboard found ({}). Is it connected and not claimed by another program?",
+        KEYBOARDS.iter().map(|d| d.name).collect::<Vec<_>>().join(", ")
     ))
 }

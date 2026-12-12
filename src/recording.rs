@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use anyhow::Result;
 use evdev::{Device as EvdevDevice, InputEventKind, Key};
 
-use crate::events::G815;
+use crate::events::KEYBOARDS;
 
 /// Recording state machine states
 #[derive(Debug)]
@@ -196,7 +196,7 @@ impl Default for Recorder {
     }
 }
 
-/// Find the G815 keyboard evdev device (interface 0, standard keyboard)
+/// Find the supported keyboard's evdev device (the standard keyboard, not the G-key interface)
 fn find_keyboard_evdev() -> Option<PathBuf> {
     let devices = evdev::enumerate();
     for (path, device) in devices {
@@ -208,7 +208,7 @@ fn find_keyboard_evdev() -> Option<PathBuf> {
             id.product(),
             device.name()
         );
-        if id.vendor() == G815.vendor_id && id.product() == G815.product_id {
+        if KEYBOARDS.iter().any(|k| id.vendor() == k.vendor_id && id.product() == k.product_id) {
             // Check if this device has regular keyboard keys AND LED support
             // Interface 0 (main keyboard) has LEDs, interface 1 (G-keys) does not
             let has_keys = device
@@ -227,7 +227,7 @@ fn find_keyboard_evdev() -> Option<PathBuf> {
             }
         }
     }
-    log::warn!("G815 keyboard evdev device not found");
+    log::warn!("Keyboard evdev device not found");
     None
 }
 
