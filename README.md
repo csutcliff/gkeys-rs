@@ -21,14 +21,18 @@ A Rust daemon for handling Logitech keyboard G-key macros on Linux via hidraw.
 |----------|--------|--------|--------|
 | Logitech G815 | `046d:c33f` | 5 | **Tested & Working** |
 
-### Probably Compatible (Untested)
+### Experimental (Untested)
 
-These keyboards share similar HID interfaces and G-key layouts:
+These come from one user's report ([#1](https://github.com/csutcliff/gkeys-rs/issues/1)) and have not been run on real hardware by the maintainer. G-key and M-key events and the M and MR LEDs are wired up; the G-key and keyboard colour commands (`rgb_color`) are not sent, because their HID++ feature indices have only been checked on a G815.
 
 | Keyboard | USB ID | G-Keys | Notes |
 |----------|--------|--------|-------|
-| Logitech G915 | `046d:c33e` | 5 | Wireless version of G815 |
-| Logitech G915 TKL | `046d:c343` | 5 | Tenkeyless wireless |
+| Logitech G915, wired | `046d:c33e` | 5 | Assumes the G815's interface layout |
+| Logitech G915, Lightspeed receiver | `046d:407c` | 5 | The paired keyboard's own hidraw node (driver `logitech-hidpp-device`), not the receiver's `046d:c547`. HID++ device indices 1 to 6 are tried. |
+
+Known problems on the G915 (not fixed): G-key events need the keyboard in host mode, which stops its onboard lighting effect (one user kept the lights on by running OpenRGB alongside), and the keyboard forgets G-key diversion when it is power-cycled, which the daemon does not notice until it is restarted.
+
+The G915 TKL has no G-keys, so there is nothing for this daemon to do on it.
 
 ### May Require Modifications
 

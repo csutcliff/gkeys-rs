@@ -39,8 +39,8 @@ Rust 2024 edition, MSRV 1.85. Single-binary daemon using hidraw directly (not li
 
 ### Key Design Points
 
-- **HID report format**: 20 bytes, prefix `11 ff`, byte 2 identifies event type (`0a`=G-key, `0b`=M-key, `0c`=MR)
-- **LED control**: Direct write to hidraw device (command `11 ff 0b 1c <mask>`)
+- **HID report format**: 20 bytes, prefix `11 <device index>`, byte 2 is the feature index of the event type. The device index is `ff` for a wired keyboard or the pairing slot behind a receiver (probed per keyboard, see `KEYBOARDS` in `events.rs`). The feature indices for GKEYS (0x8010), MKEYS (0x8020) and MR (0x8030) are looked up at init (`Hidpp` in `events.rs`); a G815 gives `0a`/`0b`/`0c`, a G915 behind a receiver `11`/`12`/`13`. Only the G815 is tested. The per-key RGB and G-key colour commands still hardcode G815 indices, so keyboards with `rgb: false` in `KEYBOARDS` do not get them.
+- **LED control**: Direct write to hidraw device (command `11 <device index> <MKEYS index> 1c <mask>`)
 - **RGB color**: Applied to all keyboard zones on startup and reconnect via `rgb_color` config field
 - **Profile switching**: M1/M2/M3 keys switch between `MEMORY_1`/`MEMORY_2`/`MEMORY_3` config sections
 - **Auto-reconnection**: Survives KVM switches, monitor standby, USB resets
