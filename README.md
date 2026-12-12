@@ -109,6 +109,8 @@ Set a static color for the entire keyboard on daemon startup:
 | `sequence` | Key sequence | `"do": "ctrl+a ctrl+c"` |
 | `nothing` | Disable key | (no `do` field needed) |
 
+`typeout` sends key codes as for a US keyboard. On a UK layout, set `"keyboard_mapping": "gb"` at the top level of the config so `"`, `@`, `#`, `~`, `\`, `|` and `£` come out right. Characters with no key on the layout (`é`, for instance) are skipped, with a warning in the log.
+
 ## Usage
 
 ### Systemd Service (Recommended)

@@ -42,6 +42,7 @@ Rust 2024 edition, MSRV 1.85. Single-binary daemon using hidraw directly (not li
 - **HID report format**: 20 bytes, prefix `11 ff`, byte 2 identifies event type (`0a`=G-key, `0b`=M-key, `0c`=MR)
 - **LED control**: Direct write to hidraw device (command `11 ff 0b 1c <mask>`)
 - **RGB color**: Applied to all keyboard zones on startup and reconnect via `rgb_color` config field
+- **Typeout**: `typeout` sends key codes, so what appears depends on the desktop layout. `keyboard_mapping` in the config picks the table (`Layout` in `uinput.rs`: US default, `gb`); letters come from `KEY_MAP` because key codes follow the QWERTY rows, not the alphabet (they were once built as `KEY_A + i`, which typed the wrong key for every letter after `a`).
 - **Profile switching**: M1/M2/M3 keys switch between `MEMORY_1`/`MEMORY_2`/`MEMORY_3` config sections
 - **Auto-reconnection**: Survives KVM switches, monitor standby, USB resets
 - **HID buffer drain**: After initialization and LED setup, the keyboard queues HID response reports in the hidraw buffer. These are drained before entering the event loop to prevent phantom G-key events (e.g., G1 firing on every boot). The MR LED has separate debounce logic (`is_mr_event_from_led`) for phantom events caused by LED writes during normal operation.
