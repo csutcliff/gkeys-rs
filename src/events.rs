@@ -15,6 +15,8 @@ pub enum Event {
     MRKey,
     /// Memory Record key released
     MRKeyRelease,
+    /// A wireless keyboard powered back on and needs its setup repeated
+    Reconnected,
 }
 
 /// Keyboard definition with HID patterns
@@ -28,10 +30,6 @@ pub struct KeyboardDef {
     pub interface: Option<u8>,
     /// HID++ device indices to try, in order, until one answers a ping.
     pub device_indices: &'static [u8],
-    /// The G-key and full-keyboard colour commands use feature indices that
-    /// were only ever checked on a G815, so other models skip them rather
-    /// than write to a feature that may be something else.
-    pub rgb: bool,
     pub num_gkeys: u8,
     pub num_mkeys: u8,
 }
@@ -51,6 +49,22 @@ pub struct Hidpp {
     pub gkeys: Option<u8>,
     pub mkeys: Option<u8>,
     pub mr: Option<u8>,
+    /// Lighting features; `None` when the keyboard lacks per-key lighting or RGB effects.
+    pub rgb: Option<RgbIdx>,
+    /// WIRELESS_DEVICE_STATUS (0x1d4b): a wireless keyboard announces here that it
+    /// has powered on and wants its settings sent again. Wired keyboards lack it.
+    pub wireless: Option<u8>,
+}
+
+/// Feature indices the colour commands are sent to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RgbIdx {
+    /// DISABLE_KEYS_BY_USAGE (0x4522); only used to reset the key state before direct mode.
+    pub disable_keys: Option<u8>,
+    /// RGB_EFFECTS (0x8071)
+    pub effects: u8,
+    /// PER_KEY_LIGHTING_V2 (0x8081)
+    pub per_key: u8,
 }
 
 /// HID++ device index for a keyboard addressed directly (wired).
@@ -58,15 +72,21 @@ pub const DIRECT_INDEX: u8 = 0xff;
 
 impl Default for Hidpp {
     fn default() -> Self {
-        Self { device: DIRECT_INDEX, gkeys: None, mkeys: None, mr: None }
+        Self { device: DIRECT_INDEX, gkeys: None, mkeys: None, mr: None, rgb: None, wireless: None }
     }
 }
 
 impl Hidpp {
     /// The indices a G815 reports, which this daemon was first written against.
     #[cfg(test)]
-    pub const G815: Self =
-        Self { device: DIRECT_INDEX, gkeys: Some(0x0a), mkeys: Some(0x0b), mr: Some(0x0c) };
+    pub const G815: Self = Self {
+        device: DIRECT_INDEX,
+        gkeys: Some(0x0a),
+        mkeys: Some(0x0b),
+        mr: Some(0x0c),
+        rgb: Some(RgbIdx { disable_keys: Some(0x08), effects: 0x0f, per_key: 0x10 }),
+        wireless: None,
+    };
 }
 
 /// Supported keyboards, first match wins. Only the G815 has been tested; the
@@ -78,7 +98,6 @@ pub const KEYBOARDS: &[KeyboardDef] = &[
         product_id: 0xc33f,
         interface: Some(1),
         device_indices: &[DIRECT_INDEX],
-        rgb: true,
         num_gkeys: 5,
         num_mkeys: 3,
     },
@@ -89,7 +108,6 @@ pub const KEYBOARDS: &[KeyboardDef] = &[
         product_id: 0xc33e,
         interface: Some(1),
         device_indices: &[DIRECT_INDEX],
-        rgb: false,
         num_gkeys: 5,
         num_mkeys: 3,
     },
@@ -102,7 +120,6 @@ pub const KEYBOARDS: &[KeyboardDef] = &[
         product_id: 0x407c,
         interface: None,
         device_indices: &[1, 2, 3, 4, 5, 6],
-        rgb: false,
         num_gkeys: 5,
         num_mkeys: 3,
     },
@@ -151,6 +168,15 @@ pub fn parse_report(data: &[u8], hidpp: &Hidpp) -> Option<Event> {
                 _ => None,
             }
         }
+        // Wireless keyboard (re)connected. Event 0 carries [status, request, reason];
+        // request 1 means the keyboard wants its settings sent again.
+        i if i == hidpp.wireless => {
+            if data[3] >> 4 == 0 && data.get(5) == Some(&1) {
+                Some(Event::Reconnected)
+            } else {
+                None
+            }
+        }
         // MR key (record)
         i if i == hidpp.mr => {
             let mask = data[4];
@@ -196,11 +222,11 @@ pub fn mr_led_command(on: bool, mr_idx: u8) -> [u8; 20] {
 /// Sets the RGB color for a single G-key (1-5)
 /// Command: [0x11, 0xff, 0x10, 0x6c, r, g, b, key_addr, 0xff, ...]
 /// G-key addresses: G1=0xb4, G2=0xb5, G3=0xb6, G4=0xb7, G5=0xb8
-pub fn gkey_led_command(gkey: u8, r: u8, g: u8, b: u8) -> [u8; 20] {
+pub fn gkey_led_command(gkey: u8, r: u8, g: u8, b: u8, per_key: u8) -> [u8; 20] {
     let mut cmd = [0u8; 20];
     cmd[0] = 0x11;
     cmd[1] = 0xff;
-    cmd[2] = 0x10;
+    cmd[2] = per_key;
     cmd[3] = 0x6c;
     cmd[4] = r;
     cmd[5] = g;
@@ -213,11 +239,11 @@ pub fn gkey_led_command(gkey: u8, r: u8, g: u8, b: u8) -> [u8; 20] {
 
 /// Set all G-keys (1-5) to the same color in a single command
 /// Command: [0x11, 0xff, 0x10, 0x6c, r, g, b, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xff, ...]
-pub fn all_gkeys_led_command(r: u8, g: u8, b: u8) -> [u8; 20] {
+pub fn all_gkeys_led_command(r: u8, g: u8, b: u8, per_key: u8) -> [u8; 20] {
     let mut cmd = [0u8; 20];
     cmd[0] = 0x11;
     cmd[1] = 0xff;
-    cmd[2] = 0x10;
+    cmd[2] = per_key;
     cmd[3] = 0x6c;
     cmd[4] = r;
     cmd[5] = g;
@@ -235,11 +261,11 @@ pub fn all_gkeys_led_command(r: u8, g: u8, b: u8) -> [u8; 20] {
 /// Commit LED changes
 /// Must be sent after setting key colors for changes to take effect
 /// Command: [0x11, 0xff, 0x10, 0x7f, ...]
-pub fn led_commit_command() -> [u8; 20] {
+pub fn led_commit_command(per_key: u8) -> [u8; 20] {
     let mut cmd = [0u8; 20];
     cmd[0] = 0x11;
     cmd[1] = 0xff;
-    cmd[2] = 0x10;
+    cmd[2] = per_key;
     cmd[3] = 0x7f;
     cmd
 }
@@ -247,34 +273,27 @@ pub fn led_commit_command() -> [u8; 20] {
 /// G815 direct mode initialization sequence
 /// Must be called before setting per-key colors for full keyboard control
 /// Based on OpenRGB's InitializeDirect() method
-pub fn direct_mode_init_commands() -> [[u8; 20]; 4] {
-    let mut cmd1 = [0u8; 20];
-    cmd1[0] = 0x11;
-    cmd1[1] = 0xff;
-    cmd1[2] = 0x08;
-    cmd1[3] = 0x3e;
-
-    let mut cmd2 = [0u8; 20];
-    cmd2[0] = 0x11;
-    cmd2[1] = 0xff;
-    cmd2[2] = 0x08;
-    cmd2[3] = 0x1e;
-
-    let mut cmd3 = [0u8; 20];
-    cmd3[0] = 0x11;
-    cmd3[1] = 0xff;
-    cmd3[2] = 0x0f;
-    cmd3[3] = 0x1e;
+pub fn direct_mode_init_commands(rgb: &RgbIdx) -> Vec<[u8; 20]> {
+    let cmd = |idx: u8, function: u8| {
+        let mut c = [0u8; 20];
+        c[0] = 0x11;
+        c[1] = 0xff;
+        c[2] = idx;
+        c[3] = function;
+        c
+    };
+    let mut cmds = Vec::new();
+    if let Some(disable_keys) = rgb.disable_keys {
+        cmds.push(cmd(disable_keys, 0x3e));
+        cmds.push(cmd(disable_keys, 0x1e));
+    }
+    let mut cmd3 = cmd(rgb.effects, 0x1e);
     cmd3[0x10] = 0x01;
-
-    let mut cmd4 = [0u8; 20];
-    cmd4[0] = 0x11;
-    cmd4[1] = 0xff;
-    cmd4[2] = 0x0f;
-    cmd4[3] = 0x1e;
+    let mut cmd4 = cmd(rgb.effects, 0x1e);
     cmd4[4] = 0x01;
-
-    [cmd1, cmd2, cmd3, cmd4]
+    cmds.push(cmd3);
+    cmds.push(cmd4);
+    cmds
 }
 
 /// All G815 key addresses for per-key LED control
@@ -317,14 +336,14 @@ const G815_ALL_KEYS: &[u8] = &[
 /// Generate HID commands to set the entire keyboard to one color
 /// Uses per-key format (0x1F frame type) for maximum compatibility
 /// Returns a Vec of 20-byte commands that should be sent followed by led_commit_command()
-pub fn full_keyboard_color_commands(r: u8, g: u8, b: u8) -> Vec<[u8; 20]> {
+pub fn full_keyboard_color_commands(r: u8, g: u8, b: u8, per_key: u8) -> Vec<[u8; 20]> {
     G815_ALL_KEYS
         .iter()
         .map(|&key| {
             let mut cmd = [0u8; 20];
             cmd[0] = 0x11;
             cmd[1] = 0xff;
-            cmd[2] = 0x10;
+            cmd[2] = per_key;
             cmd[3] = 0x1f; // Single-key frame type (LOGITECH_G815_ZONE_FRAME_TYPE_LITTLE)
             cmd[4] = key;
             cmd[5] = r;
@@ -372,7 +391,7 @@ mod tests {
     #[test]
     fn parsing_follows_the_keyboards_own_indices() {
         // A G915 behind a receiver reported 0x11/0x12/0x13 (issue #1)
-        let f = Hidpp { device: DIRECT_INDEX, gkeys: Some(0x11), mkeys: Some(0x12), mr: Some(0x13) };
+        let f = Hidpp { gkeys: Some(0x11), mkeys: Some(0x12), mr: Some(0x13), ..Hidpp::default() };
         let report = |idx: u8, mask: u8| {
             let mut r = [0u8; 20];
             r[..5].copy_from_slice(&[0x11, 0xff, idx, 0x00, mask]);
@@ -408,5 +427,45 @@ mod tests {
     fn led_commands_use_the_given_index() {
         assert_eq!(led_command(2, 0x12)[2], 0x12);
         assert_eq!(mr_led_command(true, 0x13)[2], 0x13);
+    }
+
+    #[test]
+    fn colour_commands_use_the_given_indices() {
+        assert_eq!(all_gkeys_led_command(1, 2, 3, 0x17)[2], 0x17);
+        assert_eq!(gkey_led_command(2, 1, 2, 3, 0x17)[2], 0x17);
+        assert_eq!(led_commit_command(0x17)[2], 0x17);
+        assert!(full_keyboard_color_commands(1, 2, 3, 0x17).iter().all(|c| c[2] == 0x17));
+
+        let init = direct_mode_init_commands(&RgbIdx { disable_keys: Some(0x0f), effects: 0x16, per_key: 0x17 });
+        let idx: Vec<u8> = init.iter().map(|c| c[2]).collect();
+        assert_eq!(idx, [0x0f, 0x0f, 0x16, 0x16]);
+        // Without DISABLE_KEYS_BY_USAGE only the effect commands remain
+        let init = direct_mode_init_commands(&RgbIdx { disable_keys: None, effects: 0x16, per_key: 0x17 });
+        assert_eq!(init.len(), 2);
+    }
+
+    #[test]
+    fn g815_colour_commands_are_unchanged() {
+        // The indices a G815 gets from the lookup must reproduce what was hardcoded before
+        let rgb = Hidpp::G815.rgb.unwrap();
+        let idx: Vec<u8> = direct_mode_init_commands(&rgb).iter().map(|c| c[2]).collect();
+        assert_eq!(idx, [0x08, 0x08, 0x0f, 0x0f]);
+        assert_eq!(led_commit_command(rgb.per_key)[2], 0x10);
+        assert_eq!(all_gkeys_led_command(1, 2, 3, rgb.per_key)[..4], [0x11, 0xff, 0x10, 0x6c]);
+    }
+
+    #[test]
+    fn a_wireless_keyboard_asking_for_setup_is_a_reconnect() {
+        let f = Hidpp { wireless: Some(0x1a), ..Hidpp::G815 };
+        // [status: reconnection, request: reconfigure, reason: power switch]
+        let mut r = [0u8; 20];
+        r[..8].copy_from_slice(&[0x11, 0xff, 0x1a, 0x00, 0x01, 0x01, 0x01, 0x00]);
+        assert_eq!(parse_report(&r, &f), Some(Event::Reconnected));
+        // No reconfigure request
+        r[5] = 0x00;
+        assert_eq!(parse_report(&r, &f), None);
+        // A wired keyboard has no such feature, so its index 0x1a means nothing
+        r[5] = 0x01;
+        assert_eq!(parse_report(&r, &Hidpp::G815), None);
     }
 }

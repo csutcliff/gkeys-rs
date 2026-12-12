@@ -149,7 +149,7 @@ fn main() -> Result<()> {
         };
 
         // Create LED controller for this device
-        let led_ctrl = match LedController::new(device.path().clone(), device.hidpp(), device.def().rgb) {
+        let led_ctrl = match LedController::new(device.path().clone(), device.hidpp()) {
             Ok(ctrl) => ctrl,
             Err(e) => {
                 log::error!("Failed to create LED controller: {}", e);
@@ -218,6 +218,12 @@ fn main() -> Result<()> {
             };
 
             match event_result {
+                // Keyboard switched off and on: it forgot diversion and its
+                // colours, so set everything up again as for a fresh connection.
+                Ok(Some(Event::Reconnected)) => {
+                    log::info!("Keyboard reconnected - initializing again");
+                    break;
+                }
                 Ok(Some(event)) => {
                     // Check if recorder should handle this event
                     if let Some(action) = handle_event_for_recording(
@@ -454,6 +460,7 @@ fn handle_event(
         Event::MRKeyRelease => {
             log::trace!("MR released");
         }
+        Event::Reconnected => {} // acted on by the read loop
     }
 }
 

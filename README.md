@@ -23,14 +23,16 @@ A Rust daemon for handling Logitech keyboard G-key macros on Linux via hidraw.
 
 ### Experimental (Untested)
 
-These come from one user's report ([#1](https://github.com/csutcliff/gkeys-rs/issues/1)) and have not been run on real hardware by the maintainer. G-key and M-key events and the M and MR LEDs are wired up; the G-key and keyboard colour commands (`rgb_color`) are not sent, because their HID++ feature indices have only been checked on a G815.
+These come from one user's report ([#1](https://github.com/csutcliff/gkeys-rs/issues/1)) and have not been run on real hardware by the maintainer. G-key and M-key events, the M and MR LEDs, and the G-key and keyboard colour commands (`rgb_color`) are all sent to feature indices the keyboard reports at startup; on a G815 those come out as the values the daemon always used.
 
 | Keyboard | USB ID | G-Keys | Notes |
 |----------|--------|--------|-------|
 | Logitech G915, wired | `046d:c33e` | 5 | Assumes the G815's interface layout |
 | Logitech G915, Lightspeed receiver | `046d:407c` | 5 | The paired keyboard's own hidraw node (driver `logitech-hidpp-device`), not the receiver's `046d:c547`. HID++ device indices 1 to 6 are tried. |
 
-Known problems on the G915 (not fixed): G-key events need the keyboard in host mode, which stops its onboard lighting effect (one user kept the lights on by running OpenRGB alongside), and the keyboard forgets G-key diversion when it is power-cycled, which the daemon does not notice until it is restarted.
+Host mode, which G-key events need, stops the keyboard's onboard lighting effect. The daemon draws a single static colour instead: set `rgb_color` in the config. The effect itself cannot be kept, because the keys then also type their onboard bindings (G1 types "1").
+
+A wireless keyboard that is switched off and on forgets G-key diversion. The daemon listens for the keyboard's power-on notification (HID++ feature 0x1d4b) and sets everything up again. That path has not been exercised on real hardware.
 
 The G915 TKL has no G-keys, so there is nothing for this daemon to do on it.
 

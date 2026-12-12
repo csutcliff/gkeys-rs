@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-use crate::events::{self, Hidpp};
+use crate::events::{self, Hidpp, RgbIdx};
 
 /// Commands that can be sent to the LED controller thread
 #[derive(Debug)]
@@ -61,7 +61,7 @@ pub struct LedController {
 
 impl LedController {
     /// Create a new LED controller with its own thread
-    pub fn new(device_path: PathBuf, hidpp: Hidpp, rgb: bool) -> Result<Self> {
+    pub fn new(device_path: PathBuf, hidpp: Hidpp) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let mr_led_write_time = Arc::new(AtomicU64::new(0));
         let mr_time_clone = mr_led_write_time.clone();
@@ -70,7 +70,7 @@ impl LedController {
         let thread = thread::Builder::new()
             .name("led-controller".into())
             .spawn(move || {
-                if let Err(e) = led_worker(path_clone, hidpp, rgb, rx, mr_time_clone) {
+                if let Err(e) = led_worker(path_clone, hidpp, rx, mr_time_clone) {
                     log::error!("LED worker error: {}", e);
                 }
             })
@@ -177,7 +177,6 @@ fn current_time_ms() -> u64 {
 fn led_worker(
     device_path: PathBuf,
     hidpp: Hidpp,
-    rgb: bool,
     rx: Receiver<LedCommand>,
     mr_led_write_time: Arc<AtomicU64>,
 ) -> Result<()> {
@@ -196,11 +195,13 @@ fn led_worker(
         data[1] = hidpp.device;
         write_raw(file, &data, dead);
     };
-    // The G-key and full-keyboard colour commands hardcode G815 feature
-    // indices, so keyboards not verified against them get none of them.
-    let write_rgb = |file: &mut std::fs::File, data: &[u8; 20], dead: &mut bool| {
-        if rgb {
-            write_report(file, data, dead);
+    // A keyboard without the lighting features gets no colour commands, rather
+    // than a report that lands on whatever feature has that index.
+    let write_rgb = |file: &mut std::fs::File, cmds: &dyn Fn(&RgbIdx) -> Vec<[u8; 20]>, dead: &mut bool| {
+        if let Some(rgb) = hidpp.rgb {
+            for cmd in cmds(&rgb) {
+                write_report(file, &cmd, dead);
+            }
         }
     };
     // A keyboard without the MKEYS or MR feature has no such LED: write nothing
@@ -244,8 +245,7 @@ fn led_worker(
                     }
 
                     LedCommand::SetAllGKeysLed { r, g, b } => {
-                        write_rgb(&mut file, &events::all_gkeys_led_command(r, g, b), &mut dead);
-                        write_rgb(&mut file, &events::led_commit_command(), &mut dead);
+                        write_rgb(&mut file, &|i| vec![events::all_gkeys_led_command(r, g, b, i.per_key), events::led_commit_command(i.per_key)], &mut dead);
                     }
 
                     LedCommand::SetGKeysRecording { selected_gkey } => {
@@ -255,9 +255,9 @@ fn led_worker(
                             } else {
                                 (0, 0, 0) // Off for others
                             };
-                            write_rgb(&mut file, &events::gkey_led_command(g, r, gv, b), &mut dead);
+                            write_rgb(&mut file, &|i| vec![events::gkey_led_command(g, r, gv, b, i.per_key)], &mut dead);
                         }
-                        write_rgb(&mut file, &events::led_commit_command(), &mut dead);
+                        write_rgb(&mut file, &|i| vec![events::led_commit_command(i.per_key)], &mut dead);
                     }
 
                     LedCommand::StartMrFlashing => {
@@ -291,26 +291,22 @@ fn led_worker(
 
                     LedCommand::SetFullKeyboardColor { r, g, b } => {
                         // Send initialization sequence first (required for direct mode)
-                        for cmd in events::direct_mode_init_commands() {
-                            write_rgb(&mut file, &cmd, &mut dead);
-                        }
-                        // Set all keys to the specified color
-                        for cmd in events::full_keyboard_color_commands(r, g, b) {
-                            write_rgb(&mut file, &cmd, &mut dead);
-                        }
-                        write_rgb(&mut file, &events::led_commit_command(), &mut dead);
+                        write_rgb(
+                            &mut file,
+                            &|i| {
+                                let mut cmds = events::direct_mode_init_commands(i);
+                                // Set all keys to the specified color
+                                cmds.extend(events::full_keyboard_color_commands(r, g, b, i.per_key));
+                                cmds.push(events::led_commit_command(i.per_key));
+                                cmds
+                            },
+                            &mut dead,
+                        );
                     }
 
                     LedCommand::RestoreGKeysColor { color } => {
-                        match color {
-                            Some((r, g, b)) => {
-                                write_rgb(&mut file, &events::all_gkeys_led_command(r, g, b), &mut dead);
-                            }
-                            None => {
-                                write_rgb(&mut file, &events::all_gkeys_led_command(0, 0, 0), &mut dead);
-                            }
-                        }
-                        write_rgb(&mut file, &events::led_commit_command(), &mut dead);
+                        let (r, g, b) = color.unwrap_or((0, 0, 0));
+                        write_rgb(&mut file, &|i| vec![events::all_gkeys_led_command(r, g, b, i.per_key), events::led_commit_command(i.per_key)], &mut dead);
                     }
 
                     LedCommand::Shutdown => {
@@ -318,8 +314,7 @@ fn led_worker(
                             // Turn off LEDs before exiting
                             mr_led_write_time.store(current_time_ms(), Ordering::SeqCst);
                             write_mr(&mut file, false, &mut dead);
-                            write_rgb(&mut file, &events::all_gkeys_led_command(0, 0, 0), &mut dead);
-                            write_rgb(&mut file, &events::led_commit_command(), &mut dead);
+                            write_rgb(&mut file, &|i| vec![events::all_gkeys_led_command(0, 0, 0, i.per_key), events::led_commit_command(i.per_key)], &mut dead);
                         }
                         log::debug!("LED worker shutting down");
                         break;

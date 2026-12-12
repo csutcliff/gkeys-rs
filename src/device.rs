@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 
-use crate::events::{parse_report, Event, Hidpp, KeyboardDef, KEYBOARDS};
+use crate::events::{parse_report, Event, Hidpp, KeyboardDef, RgbIdx, KEYBOARDS};
 
 /// How long to wait for a HID++ response before retrying
 const HIDPP_RESPONSE_TIMEOUT: Duration = Duration::from_millis(200);
@@ -48,9 +48,6 @@ impl Device {
             .open(&path)
             .with_context(|| format!("Failed to open {}", path.display()))?;
         log::info!("Opened device: {} ({})", path.display(), def.name);
-        if !def.rgb {
-            log::info!("{}: G-key and keyboard colour commands are not sent (layout not verified)", def.name);
-        }
 
         let mut dev = Self { file, path, def, wake_fd, control_fd, hidpp: Hidpp::default() };
 
@@ -121,13 +118,25 @@ impl Device {
         // indices also differ between models (MKEYS 0x8020, MR 0x8030).
         let mkeys = self.optional_feature_index(0x8020).context("querying MKEYS feature index")?;
         let mr = self.optional_feature_index(0x8030).context("querying MR feature index")?;
-        self.hidpp = Hidpp { gkeys: Some(gkeys_idx), mkeys, mr, ..self.hidpp };
+        // Lighting (what the colour commands target) and the wireless power-on
+        // notification are looked up the same way; the G815 has no wireless one.
+        let disable_keys = self.optional_feature_index(0x4522).context("querying DISABLE_KEYS_BY_USAGE feature index")?;
+        let effects = self.optional_feature_index(0x8071).context("querying RGB_EFFECTS feature index")?;
+        let per_key = self.optional_feature_index(0x8081).context("querying PER_KEY_LIGHTING_V2 feature index")?;
+        let wireless = self.optional_feature_index(0x1d4b).context("querying WIRELESS_DEVICE_STATUS feature index")?;
+        let rgb = match (effects, per_key) {
+            (Some(effects), Some(per_key)) => Some(RgbIdx { disable_keys, effects, per_key }),
+            _ => None,
+        };
+        self.hidpp = Hidpp { gkeys: Some(gkeys_idx), mkeys, mr, rgb, wireless, ..self.hidpp };
         log::info!(
-            "HID++ device index 0x{:02x}, feature indices: GKEYS 0x{:02x}, MKEYS {}, MR {}",
+            "HID++ device index 0x{:02x}, feature indices: GKEYS 0x{:02x}, MKEYS {}, MR {}, per-key lighting {}, wireless status {}",
             self.hidpp.device,
             gkeys_idx,
             fmt_index(mkeys),
-            fmt_index(mr)
+            fmt_index(mr),
+            fmt_index(rgb.map(|r| r.per_key)),
+            fmt_index(wireless)
         );
 
         // Enable G-key diversion so G-key presses generate HID++ vendor
@@ -247,11 +256,6 @@ impl Device {
     /// Device and feature indices found at init, for the LED controller
     pub fn hidpp(&self) -> Hidpp {
         self.hidpp
-    }
-
-    /// Which supported keyboard this is
-    pub fn def(&self) -> &'static KeyboardDef {
-        self.def
     }
 
     /// Drain any buffered HID reports from the device
