@@ -331,7 +331,7 @@ impl Layout {
     /// From the `keyboard_mapping` config value; empty means US.
     pub fn from_name(name: &str) -> Self {
         match name.trim().to_lowercase().as_str() {
-            "" | "us" => Self::Us,
+            "" | "us" | "en" => Self::Us,
             "gb" | "uk" => Self::Gb,
             other => {
                 log::warn!("Unknown keyboard_mapping {:?}: typing out with the US layout", other);
@@ -543,7 +543,7 @@ mod tests {
 
     #[test]
     fn us_is_the_default_and_unchanged() {
-        for name in ["", "us", "US", "somethingelse"] {
+        for name in ["", "us", "US", "en", "somethingelse"] {
             assert_eq!(Layout::from_name(name), Layout::Us);
         }
         assert_eq!(Layout::Us.key_for('@'), Some((keys::KEY_2, true)));
