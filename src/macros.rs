@@ -6,15 +6,15 @@ use anyhow::Result;
 
 use crate::config::{HotkeyType, Macro};
 use crate::proc::spawn_reaped;
-use crate::uinput::VirtualKeyboard;
+use crate::uinput::{Layout, VirtualKeyboard};
 
 pub struct MacroExecutor {
     keyboard: VirtualKeyboard,
 }
 
 impl MacroExecutor {
-    pub fn new() -> Result<Self> {
-        let keyboard = VirtualKeyboard::new()?;
+    pub fn new(layout: Layout) -> Result<Self> {
+        let keyboard = VirtualKeyboard::new(layout)?;
         Ok(Self { keyboard })
     }
 

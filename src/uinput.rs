@@ -93,6 +93,7 @@ pub mod keys {
     pub const KEY_GRAVE: u16 = 41;
     pub const KEY_LEFTSHIFT: u16 = 42;
     pub const KEY_BACKSLASH: u16 = 43;
+    pub const KEY_102ND: u16 = 86;
     pub const KEY_Z: u16 = 44;
     pub const KEY_X: u16 = 45;
     pub const KEY_C: u16 = 46;
@@ -261,13 +262,11 @@ static KEY_MAP: LazyLock<HashMap<&'static str, u16>> = LazyLock::new(|| {
 /// Character to key mapping for typeout
 static CHAR_MAP: LazyLock<HashMap<char, (u16, bool)>> = LazyLock::new(|| {
     let mut m = HashMap::new();
-    // Lowercase letters (no shift)
-    for (i, c) in ('a'..='z').enumerate() {
-        m.insert(c, (keys::KEY_A + i as u16, false));
-    }
-    // Uppercase letters (with shift)
-    for (i, c) in ('A'..='Z').enumerate() {
-        m.insert(c, (keys::KEY_A + i as u16, true));
+    // Letters, from the shortcut table: key codes follow the QWERTY rows, not the alphabet
+    for c in 'a'..='z' {
+        let key = *KEY_MAP.get(c.to_string().as_str()).expect("every letter is in KEY_MAP");
+        m.insert(c, (key, false));
+        m.insert(c.to_ascii_uppercase(), (key, true));
     }
     // Numbers
     m.insert('0', (keys::KEY_0, false));
@@ -320,13 +319,57 @@ static CHAR_MAP: LazyLock<HashMap<char, (u16, bool)>> = LazyLock::new(|| {
     m
 });
 
+/// Layout `typeout` assumes the desktop is set to. It sends physical key codes, so
+/// the same codes type different characters under another layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    Us,
+    Gb,
+}
+
+impl Layout {
+    /// From the `keyboard_mapping` config value; empty means US.
+    pub fn from_name(name: &str) -> Self {
+        match name.trim().to_lowercase().as_str() {
+            "" | "us" => Self::Us,
+            "gb" | "uk" => Self::Gb,
+            other => {
+                log::warn!("Unknown keyboard_mapping {:?}: typing out with the US layout", other);
+                Self::Us
+            }
+        }
+    }
+
+    /// Key and shift state that types `c` under this layout
+    fn key_for(self, c: char) -> Option<(u16, bool)> {
+        if self == Self::Gb {
+            // Where the GB layout differs from US; everything else is shared
+            let gb = match c {
+                '"' => Some((keys::KEY_2, true)),
+                '@' => Some((keys::KEY_APOSTROPHE, true)),
+                '£' => Some((keys::KEY_3, true)),
+                '#' => Some((keys::KEY_BACKSLASH, false)),
+                '~' => Some((keys::KEY_BACKSLASH, true)),
+                '\\' => Some((keys::KEY_102ND, false)),
+                '|' => Some((keys::KEY_102ND, true)),
+                _ => None,
+            };
+            if gb.is_some() {
+                return gb;
+            }
+        }
+        CHAR_MAP.get(&c).copied()
+    }
+}
+
 pub struct VirtualKeyboard {
     file: File,
+    layout: Layout,
 }
 
 impl VirtualKeyboard {
     /// Create a new virtual keyboard device
-    pub fn new() -> Result<Self> {
+    pub fn new(layout: Layout) -> Result<Self> {
         let file = OpenOptions::new()
             .write(true)
             .open("/dev/uinput")
@@ -366,7 +409,7 @@ impl VirtualKeyboard {
         // Give udev time to create the device node
         std::thread::sleep(std::time::Duration::from_millis(100));
 
-        Ok(Self { file })
+        Ok(Self { file, layout })
     }
 
     fn emit(&mut self, type_: u16, code: u16, value: i32) -> Result<()> {
@@ -424,7 +467,7 @@ impl VirtualKeyboard {
     /// Type a string character by character
     pub fn typeout(&mut self, text: &str) -> Result<()> {
         for c in text.chars() {
-            if let Some(&(key, shift)) = CHAR_MAP.get(&c) {
+            if let Some((key, shift)) = self.layout.key_for(c) {
                 if shift {
                     self.press(keys::KEY_LEFTSHIFT)?;
                 }
@@ -434,6 +477,8 @@ impl VirtualKeyboard {
                 }
                 // Small delay between characters
                 std::thread::sleep(std::time::Duration::from_millis(10));
+            } else {
+                log::warn!("typeout: no key for {:?}, skipped", c);
             }
         }
         Ok(())
@@ -480,5 +525,52 @@ impl Drop for VirtualKeyboard {
         unsafe {
             libc::ioctl(self.file.as_raw_fd(), UI_DEV_DESTROY);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letters_use_qwerty_key_codes_not_alphabetical_ones() {
+        // linux/input-event-codes.h: KEY_Q 16 ... KEY_A 30 ... KEY_Z 44, KEY_B 48, KEY_M 50
+        for (c, code) in [('a', 30), ('b', 48), ('c', 46), ('d', 32), ('e', 18), ('m', 50), ('n', 49), ('p', 25), ('q', 16), ('t', 20), ('z', 44)] {
+            assert_eq!(Layout::Us.key_for(c), Some((code, false)), "{c}");
+            assert_eq!(Layout::Us.key_for(c.to_ascii_uppercase()), Some((code, true)), "{c}");
+        }
+    }
+
+    #[test]
+    fn us_is_the_default_and_unchanged() {
+        for name in ["", "us", "US", "somethingelse"] {
+            assert_eq!(Layout::from_name(name), Layout::Us);
+        }
+        assert_eq!(Layout::Us.key_for('@'), Some((keys::KEY_2, true)));
+        assert_eq!(Layout::Us.key_for('#'), Some((keys::KEY_3, true)));
+        assert_eq!(Layout::Us.key_for('\\'), Some((keys::KEY_BACKSLASH, false)));
+    }
+
+    #[test]
+    fn gb_moves_the_keys_that_differ() {
+        assert_eq!(Layout::from_name("gb"), Layout::Gb);
+        assert_eq!(Layout::from_name(" UK "), Layout::Gb);
+        assert_eq!(Layout::Gb.key_for('"'), Some((keys::KEY_2, true)));
+        assert_eq!(Layout::Gb.key_for('@'), Some((keys::KEY_APOSTROPHE, true)));
+        assert_eq!(Layout::Gb.key_for('£'), Some((keys::KEY_3, true)));
+        assert_eq!(Layout::Gb.key_for('#'), Some((keys::KEY_BACKSLASH, false)));
+        assert_eq!(Layout::Gb.key_for('~'), Some((keys::KEY_BACKSLASH, true)));
+        assert_eq!(Layout::Gb.key_for('\\'), Some((keys::KEY_102ND, false)));
+        assert_eq!(Layout::Gb.key_for('|'), Some((keys::KEY_102ND, true)));
+    }
+
+    #[test]
+    fn gb_shares_everything_else_with_us() {
+        for c in (' '..='~').filter(|c| !"\"@#~\\|".contains(*c)) {
+            assert_eq!(Layout::Gb.key_for(c), Layout::Us.key_for(c), "{c:?}");
+        }
+        // No key for it on either layout
+        assert_eq!(Layout::Us.key_for('£'), None);
+        assert_eq!(Layout::Gb.key_for('é'), None);
     }
 }

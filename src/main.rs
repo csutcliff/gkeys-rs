@@ -26,6 +26,7 @@ use macros::MacroExecutor;
 use proc::spawn_reaped;
 use recording::{Recorder, RecordingAction};
 use udev_watcher::UdevWatcher;
+use uinput::Layout;
 
 /// Number of quick flashes on successful recording
 const MR_QUICK_FLASH_COUNT: u8 = 4;
@@ -55,7 +56,7 @@ fn main() -> Result<()> {
     };
 
     // Create macro executor
-    let mut executor = MacroExecutor::new()?;
+    let mut executor = MacroExecutor::new(Layout::from_name(&config.keyboard_mapping))?;
     log::info!("Virtual keyboard created");
 
     // Create macro recorder
