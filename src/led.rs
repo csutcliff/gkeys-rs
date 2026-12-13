@@ -190,25 +190,25 @@ fn led_worker(
 
     // The command builders write the direct device index (0xff); patch in
     // this keyboard's own.
-    let write_report = |file: &mut std::fs::File, data: &[u8; 20], dead: &mut bool| {
+    let write_report = |file: &mut std::fs::File, data: &[u8; 20], out: &mut WriteState| {
         let mut data = *data;
         data[1] = hidpp.device;
-        write_raw(file, &data, dead);
+        write_raw(file, &data, out);
     };
     // A keyboard without the lighting features gets no colour commands, rather
     // than a report that lands on whatever feature has that index.
-    let write_rgb = |file: &mut std::fs::File, cmds: &dyn Fn(&RgbIdx) -> Vec<[u8; 20]>, dead: &mut bool| {
+    let write_rgb = |file: &mut std::fs::File, cmds: &dyn Fn(&RgbIdx) -> Vec<[u8; 20]>, out: &mut WriteState| {
         if let Some(rgb) = hidpp.rgb {
             for cmd in cmds(&rgb) {
-                write_report(file, &cmd, dead);
+                write_report(file, &cmd, out);
             }
         }
     };
     // A keyboard without the MKEYS or MR feature has no such LED: write nothing
     // rather than a report that lands on whatever feature has that index.
-    let write_mr = |file: &mut std::fs::File, on: bool, dead: &mut bool| {
+    let write_mr = |file: &mut std::fs::File, on: bool, out: &mut WriteState| {
         if let Some(idx) = hidpp.mr {
-            write_report(file, &events::mr_led_command(on, idx), dead);
+            write_report(file, &events::mr_led_command(on, idx), out);
         }
     };
 
@@ -218,7 +218,7 @@ fn led_worker(
     // Set once a write errors out (USB removed). Skip subsequent writes
     // including the Shutdown sequence so we don't spam ENODEV warnings
     // every time a LedController is dropped after a disconnect.
-    let mut dead = false;
+    let mut out = WriteState::default();
 
     loop {
         // Use timeout to handle flashing
@@ -235,17 +235,17 @@ fn led_worker(
                     LedCommand::SetMrLed(on) => {
                         // Set flag before writing MR LED command
                         mr_led_write_time.store(current_time_ms(), Ordering::SeqCst);
-                        write_mr(&mut file, on, &mut dead);
+                        write_mr(&mut file, on, &mut out);
                     }
 
                     LedCommand::SetProfileLed(profile) => {
                         if let Some(idx) = hidpp.mkeys {
-                            write_report(&mut file, &events::led_command(profile, idx), &mut dead);
+                            write_report(&mut file, &events::led_command(profile, idx), &mut out);
                         }
                     }
 
                     LedCommand::SetAllGKeysLed { r, g, b } => {
-                        write_rgb(&mut file, &|i| vec![events::all_gkeys_led_command(r, g, b, i.per_key), events::led_commit_command(i.per_key)], &mut dead);
+                        write_rgb(&mut file, &|i| vec![events::all_gkeys_led_command(r, g, b, i.per_key), events::led_commit_command(i.per_key)], &mut out);
                     }
 
                     LedCommand::SetGKeysRecording { selected_gkey } => {
@@ -255,9 +255,9 @@ fn led_worker(
                             } else {
                                 (0, 0, 0) // Off for others
                             };
-                            write_rgb(&mut file, &|i| vec![events::gkey_led_command(g, r, gv, b, i.per_key)], &mut dead);
+                            write_rgb(&mut file, &|i| vec![events::gkey_led_command(g, r, gv, b, i.per_key)], &mut out);
                         }
-                        write_rgb(&mut file, &|i| vec![events::led_commit_command(i.per_key)], &mut dead);
+                        write_rgb(&mut file, &|i| vec![events::led_commit_command(i.per_key)], &mut out);
                     }
 
                     LedCommand::StartMrFlashing => {
@@ -266,14 +266,14 @@ fn led_worker(
                         last_flash = Instant::now();
                         // Set flag before writing MR LED command
                         mr_led_write_time.store(current_time_ms(), Ordering::SeqCst);
-                        write_mr(&mut file, true, &mut dead);
+                        write_mr(&mut file, true, &mut out);
                     }
 
                     LedCommand::StopMrFlashing => {
                         flashing = false;
                         // Set flag before writing MR LED command
                         mr_led_write_time.store(current_time_ms(), Ordering::SeqCst);
-                        write_mr(&mut file, false, &mut dead);
+                        write_mr(&mut file, false, &mut out);
                     }
 
                     LedCommand::QuickFlashMr { count } => {
@@ -281,10 +281,10 @@ fn led_worker(
                         for _ in 0..count {
                             // Set flag before each MR LED command
                             mr_led_write_time.store(current_time_ms(), Ordering::SeqCst);
-                            write_mr(&mut file, true, &mut dead);
+                            write_mr(&mut file, true, &mut out);
                             thread::sleep(MR_QUICK_FLASH_INTERVAL);
                             mr_led_write_time.store(current_time_ms(), Ordering::SeqCst);
-                            write_mr(&mut file, false, &mut dead);
+                            write_mr(&mut file, false, &mut out);
                             thread::sleep(MR_QUICK_FLASH_INTERVAL);
                         }
                     }
@@ -300,21 +300,24 @@ fn led_worker(
                                 cmds.push(events::led_commit_command(i.per_key));
                                 cmds
                             },
-                            &mut dead,
+                            &mut out,
                         );
                     }
 
                     LedCommand::RestoreGKeysColor { color } => {
                         let (r, g, b) = color.unwrap_or((0, 0, 0));
-                        write_rgb(&mut file, &|i| vec![events::all_gkeys_led_command(r, g, b, i.per_key), events::led_commit_command(i.per_key)], &mut dead);
+                        write_rgb(&mut file, &|i| vec![events::all_gkeys_led_command(r, g, b, i.per_key), events::led_commit_command(i.per_key)], &mut out);
                     }
 
                     LedCommand::Shutdown => {
-                        if !dead {
-                            // Turn off LEDs before exiting
+                        if !out.dead {
+                            // Turn off LEDs before exiting. On a reconnect this
+                            // is the previous keyboard's handle, whose device has
+                            // gone, so a failed write here is expected.
+                            out.quiet = true;
                             mr_led_write_time.store(current_time_ms(), Ordering::SeqCst);
-                            write_mr(&mut file, false, &mut dead);
-                            write_rgb(&mut file, &|i| vec![events::all_gkeys_led_command(0, 0, 0, i.per_key), events::led_commit_command(i.per_key)], &mut dead);
+                            write_mr(&mut file, false, &mut out);
+                            write_rgb(&mut file, &|i| vec![events::all_gkeys_led_command(0, 0, 0, i.per_key), events::led_commit_command(i.per_key)], &mut out);
                         }
                         log::debug!("LED worker shutting down");
                         break;
@@ -329,7 +332,7 @@ fn led_worker(
                     last_flash = Instant::now();
                     // Set flag before writing MR LED command
                     mr_led_write_time.store(current_time_ms(), Ordering::SeqCst);
-                    write_mr(&mut file, flash_on, &mut dead);
+                    write_mr(&mut file, flash_on, &mut out);
                 }
             }
 
@@ -343,16 +346,79 @@ fn led_worker(
     Ok(())
 }
 
+/// One LED handle's write state. `dead` latches on the first failed write.
+/// `quiet` is set while shutting down, where a failure is expected: after a
+/// reconnect the handle being shut down belongs to the unplugged keyboard.
+#[derive(Default)]
+struct WriteState {
+    dead: bool,
+    quiet: bool,
+}
+
 /// Write a HID report to the device. Once a write fails (typically ENODEV
 /// after the USB node vanished) the `dead` flag latches and subsequent
 /// writes are skipped silently, so a dropped LedController or a burst of
 /// queued commands doesn't spam the log with repeated errors.
-fn write_raw(file: &mut std::fs::File, data: &[u8; 20], dead: &mut bool) {
-    if *dead {
+fn write_raw(file: &mut std::fs::File, data: &[u8; 20], out: &mut WriteState) {
+    if out.dead {
         return;
     }
     if let Err(e) = file.write_all(data) {
-        log::warn!("LED write failed ({}); suppressing further writes on this handle", e);
-        *dead = true;
+        if out.quiet {
+            log::debug!("LED shutdown write failed ({}); device already gone", e);
+        } else {
+            log::warn!("LED write failed ({}); suppressing further writes on this handle", e);
+        }
+        out.dead = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    // Records this thread's warnings. led_worker runs on the test's own thread
+    // below, so tests running in parallel do not see each other's records.
+    struct Capture;
+    thread_local!(static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata) -> bool { true }
+        fn log(&self, record: &log::Record) {
+            if record.level() <= log::Level::Warn {
+                WARNINGS.with(|w| w.borrow_mut().push(record.args().to_string()));
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    /// Run the worker over /dev/full, where every write fails, as it does on a
+    /// keyboard that has been unplugged, and return the warnings it logged.
+    fn warnings_from(commands: Vec<LedCommand>) -> Vec<String> {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            log::set_logger(&Capture).unwrap();
+            log::set_max_level(log::LevelFilter::Trace);
+        });
+        WARNINGS.with(|w| w.borrow_mut().clear());
+        let (tx, rx) = mpsc::channel();
+        for c in commands {
+            tx.send(c).unwrap();
+        }
+        led_worker(PathBuf::from("/dev/full"), Hidpp::G815, rx, Arc::new(AtomicU64::new(0))).unwrap();
+        WARNINGS.with(|w| w.borrow().clone())
+    }
+
+    // Dropping the previous keyboard's controller on reconnect shuts down a
+    // handle whose device is gone; that failing is expected, not a warning.
+    #[test]
+    fn a_failed_write_while_shutting_down_is_not_a_warning() {
+        assert_eq!(warnings_from(vec![LedCommand::Shutdown]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_failed_write_to_a_live_handle_still_warns_once() {
+        let w = warnings_from(vec![LedCommand::SetProfileLed(1), LedCommand::SetMrLed(true), LedCommand::Shutdown]);
+        assert_eq!(w.len(), 1, "{w:?}");
     }
 }

@@ -75,9 +75,9 @@ fn main() -> Result<()> {
         r.store(false, Ordering::SeqCst);
     })?;
 
-    // Start udev watcher: its wake fd becomes readable on G815 remove events
-    // so blocking reads break out immediately rather than waiting for the
-    // stale fd to error. If the watcher fails to start we degrade to the
+    // Start udev watcher: its wake fd becomes readable on G815 add and remove
+    // events, so blocking reads break out on a remove rather than waiting for
+    // the stale fd to error, and a reconnect backoff ends on an add. If the watcher fails to start we degrade to the
     // old behaviour (poll-on-error) rather than crashing.
     let udev = match UdevWatcher::new() {
         Ok(w) => Some(w),
@@ -135,7 +135,7 @@ fn main() -> Result<()> {
             }
             Err(e) => {
                 log::warn!("Device open/init failed: {} - retrying in {:?}", e, reconnect_delay);
-                wait_for_retry(
+                let woke = wait_for_retry(
                     reconnect_delay,
                     wake_fd,
                     control_wake_fd,
@@ -144,7 +144,7 @@ fn main() -> Result<()> {
                     &config,
                     control_listener.as_ref(),
                 );
-                reconnect_delay = (reconnect_delay * 2).min(max_reconnect_delay);
+                reconnect_delay = next_reconnect_delay(reconnect_delay, woke, max_reconnect_delay);
                 continue;
             }
         };
@@ -154,7 +154,7 @@ fn main() -> Result<()> {
             Ok(ctrl) => ctrl,
             Err(e) => {
                 log::error!("Failed to create LED controller: {}", e);
-                wait_for_retry(
+                let woke = wait_for_retry(
                     reconnect_delay,
                     wake_fd,
                     control_wake_fd,
@@ -163,7 +163,7 @@ fn main() -> Result<()> {
                     &config,
                     control_listener.as_ref(),
                 );
-                reconnect_delay = (reconnect_delay * 2).min(max_reconnect_delay);
+                reconnect_delay = next_reconnect_delay(reconnect_delay, woke, max_reconnect_delay);
                 continue;
             }
         };
@@ -334,6 +334,8 @@ fn poll_wake(
 /// So wait on both fds instead: return early when udev suggests the device is
 /// back, and answer control requests as they arrive without giving up the rest
 /// of the wait.
+///
+/// Returns true when udev cut the wait short.
 #[allow(clippy::too_many_arguments)]
 fn wait_for_retry(
     delay: Duration,
@@ -343,15 +345,15 @@ fn wait_for_retry(
     current_profile: &mut String,
     config: &Config,
     listener: Option<&ControlListener>,
-) {
+) -> bool {
     let deadline = std::time::Instant::now() + delay;
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            return;
+            return false;
         }
         match poll_wake(udev_fd, control_fd, remaining) {
-            Wake::Udev => return,
+            Wake::Udev => return true,
             Wake::Control => {
                 if let Some(c) = listener {
                     c.drain();
@@ -362,9 +364,16 @@ fn wait_for_retry(
                 drain_control_messages(control_rx, current_profile, config, None);
             }
             Wake::Interrupted => continue,
-            Wake::Elapsed => return,
+            Wake::Elapsed => return false,
         }
     }
+}
+
+/// The wait before the next open attempt. A udev wake means the keyboard just
+/// arrived and may need a moment to answer, so start again from 1 s rather than
+/// carrying on from a long wait that built up while it was unplugged.
+fn next_reconnect_delay(current: Duration, woke_by_udev: bool, max: Duration) -> Duration {
+    if woke_by_udev { Duration::from_secs(1) } else { (current * 2).min(max) }
 }
 
 /// Drain and apply any pending control-socket requests. Uses `try_recv` so
@@ -598,6 +607,16 @@ fn handle_recording_action(action: RecordingAction, config: &mut Config, led: &L
 mod tests {
     use super::*;
     use std::io::Write;
+
+    // 2026-12-13: the G815 came back 9 s into a 16 s wait and the next try
+    // was a 30 s wait after that, so the G-keys were dead for 25 s.
+    #[test]
+    fn a_udev_wake_resets_the_backoff_and_a_timeout_doubles_it() {
+        let max = Duration::from_secs(30);
+        assert_eq!(next_reconnect_delay(Duration::from_secs(16), true, max), Duration::from_secs(1));
+        assert_eq!(next_reconnect_delay(Duration::from_secs(16), false, max), max);
+        assert_eq!(next_reconnect_delay(Duration::from_secs(1), false, max), Duration::from_secs(2));
+    }
     use std::os::fd::AsRawFd;
     use std::time::Instant;
 
