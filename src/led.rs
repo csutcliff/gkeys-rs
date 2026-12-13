@@ -289,11 +289,20 @@ fn led_worker(
 
                     LedCommand::Shutdown => {
                         if !dead {
-                            // Turn off LEDs before exiting
+                            // Turn off LEDs before exiting. On a reconnect this
+                            // is the previous keyboard's handle, whose device has
+                            // gone, so a failed write here is expected.
                             mr_led_write_time.store(current_time_ms(), Ordering::SeqCst);
-                            write_report(&mut file, &events::mr_led_command(false), &mut dead);
-                            write_report(&mut file, &events::all_gkeys_led_command(0, 0, 0), &mut dead);
-                            write_report(&mut file, &events::led_commit_command(), &mut dead);
+                            for report in [
+                                events::mr_led_command(false),
+                                events::all_gkeys_led_command(0, 0, 0),
+                                events::led_commit_command(),
+                            ] {
+                                if let Err(e) = file.write_all(&report) {
+                                    log::debug!("LED shutdown write failed ({}); device already gone", e);
+                                    break;
+                                }
+                            }
                         }
                         log::debug!("LED worker shutting down");
                         break;
@@ -333,5 +342,55 @@ fn write_report(file: &mut std::fs::File, data: &[u8; 20], dead: &mut bool) {
     if let Err(e) = file.write_all(data) {
         log::warn!("LED write failed ({}); suppressing further writes on this handle", e);
         *dead = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    // Records this thread's warnings. led_worker runs on the test's own thread
+    // below, so tests running in parallel do not see each other's records.
+    struct Capture;
+    thread_local!(static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata) -> bool { true }
+        fn log(&self, record: &log::Record) {
+            if record.level() <= log::Level::Warn {
+                WARNINGS.with(|w| w.borrow_mut().push(record.args().to_string()));
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    /// Run the worker over /dev/full, where every write fails, as it does on a
+    /// keyboard that has been unplugged, and return the warnings it logged.
+    fn warnings_from(commands: Vec<LedCommand>) -> Vec<String> {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            log::set_logger(&Capture).unwrap();
+            log::set_max_level(log::LevelFilter::Trace);
+        });
+        WARNINGS.with(|w| w.borrow_mut().clear());
+        let (tx, rx) = mpsc::channel();
+        for c in commands {
+            tx.send(c).unwrap();
+        }
+        led_worker(PathBuf::from("/dev/full"), rx, Arc::new(AtomicU64::new(0))).unwrap();
+        WARNINGS.with(|w| w.borrow().clone())
+    }
+
+    // Dropping the previous keyboard's controller on reconnect shuts down a
+    // handle whose device is gone; that failing is expected, not a warning.
+    #[test]
+    fn a_failed_write_while_shutting_down_is_not_a_warning() {
+        assert_eq!(warnings_from(vec![LedCommand::Shutdown]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_failed_write_to_a_live_handle_still_warns_once() {
+        let w = warnings_from(vec![LedCommand::SetProfileLed(1), LedCommand::SetMrLed(true), LedCommand::Shutdown]);
+        assert_eq!(w.len(), 1, "{w:?}");
     }
 }
