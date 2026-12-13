@@ -346,8 +346,13 @@ fn poll_read(
         return Ok(false);
     }
 
-    // Wake fd fired - treat as disconnect. Caller handles the reconnect.
-    if wake_fd.is_some() && pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+    // Wake fd fired: a remove means disconnect, and the caller reconnects. A
+    // keyboard add alone is the G815's other hidraw node arriving after this
+    // one opened; consume it and carry on.
+    if wake_fd.is_some()
+        && pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+        && crate::udev_watcher::drain_wake(pfds[1].fd)
+    {
         bail!("wake fd signalled disconnect");
     }
 
@@ -421,4 +426,47 @@ fn find_hidraw_device() -> Result<PathBuf> {
     Err(anyhow!(
         "G815 interface 1 not found. Is the keyboard connected and not claimed by another program?"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::udev_watcher::{ADDED, REMOVED};
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    fn pipe() -> (File, File) {
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe() failed");
+        unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+    }
+
+    fn poll_with_wake(bytes: &[u8]) -> (Result<bool>, File) {
+        let (dev_r, _dev_w) = pipe();
+        let (wake_r, mut wake_w) = pipe();
+        wake_w.write_all(bytes).unwrap();
+        let mut buf = [0u8; 20];
+        let got = poll_read(dev_r.as_raw_fd(), Some(wake_r.as_raw_fd()), None, &mut buf, Duration::from_millis(100));
+        (got, wake_r)
+    }
+
+    fn pending(fd: &File) -> bool {
+        let mut pfd = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // POLLIN only: the writer has gone by now, so the pipe also reports POLLHUP.
+        unsafe { libc::poll(&mut pfd, 1, 0) > 0 && pfd.revents & libc::POLLIN != 0 }
+    }
+
+    // The G815 has two hidraw nodes, so its own return sends two adds, the
+    // second often after the daemon has already opened the first.
+    #[test]
+    fn a_keyboard_add_on_the_wake_fd_is_not_a_disconnect() {
+        let (got, wake_r) = poll_with_wake(&[ADDED, ADDED]);
+        assert!(matches!(got, Ok(false)), "got {got:?}");
+        assert!(!pending(&wake_r), "the add bytes were left in the pipe, so a blocking read would spin");
+    }
+
+    #[test]
+    fn a_keyboard_remove_on_the_wake_fd_is_a_disconnect() {
+        assert!(poll_with_wake(&[REMOVED]).0.is_err());
+        assert!(poll_with_wake(&[ADDED, REMOVED]).0.is_err());
+    }
 }

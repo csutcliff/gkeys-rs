@@ -1,8 +1,9 @@
 //! Udev-based USB hotplug watcher
 //!
-//! Watches for remove events on the G815's hidraw/USB nodes and wakes the
-//! main loop via a pipe fd so blocking reads break out immediately instead
-//! of waiting for an I/O error on the stale fd.
+//! Watches for add and remove events on the G815's hidraw nodes and wakes the
+//! main loop via a pipe fd: a remove breaks a blocking read out immediately
+//! instead of waiting for an I/O error on the stale fd, and an add cuts a
+//! reconnect backoff short so the keyboard is picked up as soon as it is back.
 
 use std::io::Write;
 use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
@@ -13,6 +14,11 @@ use anyhow::{Context, Result};
 use udev::{EventType, MonitorBuilder};
 
 use crate::events::G815;
+
+/// What the watcher writes to the wake pipe. A remove means the open device
+/// is gone; an add only means it is worth trying to open one now.
+pub const REMOVED: u8 = 1;
+pub const ADDED: u8 = 2;
 
 pub struct UdevWatcher {
     wake_rx: OwnedFd,
@@ -47,24 +53,38 @@ impl UdevWatcher {
 
     /// Drain any pending wake bytes so subsequent polls only fire on NEW events.
     pub fn drain(&self) {
-        let fd = self.wake_rx.as_raw_fd();
-        let mut buf = [0u8; 64];
-        loop {
-            // Non-blocking peek via poll(0) then read
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
-            if ret <= 0 {
-                break;
-            }
-            let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut _, buf.len()) };
-            if n <= 0 {
-                break;
-            }
+        drain_wake(self.wake_rx.as_raw_fd());
+    }
+}
+
+/// Read every pending byte from a wake pipe without blocking. True if any of
+/// them was a remove, or the watcher thread has gone (the pipe hung up), which
+/// was always treated as a disconnect.
+pub fn drain_wake(fd: RawFd) -> bool {
+    let mut buf = [0u8; 64];
+    let mut removed = false;
+    loop {
+        // Non-blocking peek via poll(0) then read
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if ret <= 0 {
+            return removed;
         }
+        if pfd.revents & libc::POLLIN == 0 {
+            return true; // POLLHUP/POLLERR with nothing left to read
+        }
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut _, buf.len()) };
+        if n == 0 {
+            return true;
+        }
+        if n < 0 {
+            return removed;
+        }
+        removed |= buf[..n as usize].iter().any(|&b| b != ADDED);
     }
 }
 
@@ -118,20 +138,30 @@ fn run_watcher(tx_fd: OwnedFd) -> Result<()> {
         }
 
         for event in monitor.iter() {
-            if event.event_type() != EventType::Remove {
+            let Some(byte) = wake_byte(event.event_type()) else {
                 continue;
-            }
+            };
             if !event_matches_g815(&event, &target_vendor, &target_product) {
                 continue;
             }
 
             log::info!(
-                "udev: remove event for {} - waking main loop",
+                "udev: {} event for {} - waking main loop",
+                event.event_type(),
                 event.sysname().to_string_lossy()
             );
-            // Any byte will do; main loop treats readability as "disconnect".
-            let _ = tx.write_all(&[1u8]);
+            // A connected device treats only REMOVED as a disconnect; either
+            // byte cuts short a reconnect backoff.
+            let _ = tx.write_all(&[byte]);
         }
+    }
+}
+
+fn wake_byte(event_type: EventType) -> Option<u8> {
+    match event_type {
+        EventType::Add => Some(ADDED),
+        EventType::Remove => Some(REMOVED),
+        _ => None,
     }
 }
 
@@ -153,4 +183,17 @@ fn event_matches_g815(event: &udev::Event, vendor: &str, product: &str) -> bool 
         node = dev.parent();
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adds_and_removes_get_their_own_byte_and_nothing_else_wakes() {
+        assert_eq!(wake_byte(EventType::Add), Some(ADDED));
+        assert_eq!(wake_byte(EventType::Remove), Some(REMOVED));
+        assert_eq!(wake_byte(EventType::Change), None);
+        assert_eq!(wake_byte(EventType::Bind), None);
+    }
 }
