@@ -257,16 +257,15 @@ impl Device {
             if !poll_read(self.file.as_raw_fd(), None, None, &mut resp, remaining, &mut || true)? {
                 continue;
             }
-            // HID++ 2.0 error: header 0x11 0xff then feature_idx=0xff, the
-            // original feature is in resp[3]'s high nibble... We're
-            // conservative: require our feature+function to match exactly.
             let dev_idx = self.hidpp.device;
             if resp[0] == 0x11 && resp[1] == dev_idx && resp[2] == feature_idx && resp[3] == function {
                 return Ok(resp);
             }
-            // Error report echoing back our request: feature_idx=0x8f means
-            // "error response" in HID++ 2.0. Surface as an error.
-            if resp[0] == 0x11 && resp[1] == dev_idx && resp[2] == 0x8f
+            // An error answer to our request, which echoes its feature index
+            // and function before the code. Two forms: HID++ 1.0 (0x8f, in a
+            // short report), which is how a receiver answers for a keyboard it
+            // cannot reach, and HID++ 2.0 (0xff) from the keyboard itself.
+            if matches!(resp[0], 0x10 | 0x11) && resp[1] == dev_idx && matches!(resp[2], 0x8f | 0xff)
                 && resp[3] == feature_idx && resp[4] == function
             {
                 bail!(
@@ -616,6 +615,56 @@ mod tests {
         assert!(!is_preferred(open, &mut Vec::new(), &nodes(&[])));
         assert!(!is_preferred(open, &mut nodes(&["hidraw16"]), &nodes(&["hidraw16"])));
         assert!(!is_preferred(open, &mut Vec::new(), &nodes(&["hidraw16", "hidraw8"])));
+    }
+
+    /// A Device whose hidraw node is one end of a datagram socket pair; the
+    /// other end plays the keyboard or its receiver.
+    fn fake_device(device_index: u8) -> (Device, std::os::unix::net::UnixDatagram) {
+        let (ours, theirs) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let dev = Device {
+            file: File::from(std::os::fd::OwnedFd::from(ours)),
+            path: PathBuf::from("/dev/null"),
+            def: &KEYBOARDS[0],
+            wake_fd: None,
+            control_fd: None,
+            hidpp: Hidpp { device: device_index, ..Hidpp::default() },
+            skipped: Vec::new(),
+        };
+        (dev, theirs)
+    }
+
+    // Issue #1: with the keyboard on its cable the receiver answers for its
+    // slot with a short HID++ 1.0 error (10 01 8f 00 11 08 00 in the log).
+    // That is an answer, not silence to sit out the timeout on, slot by slot.
+    #[test]
+    fn a_receiver_error_for_our_request_fails_the_call_at_once() {
+        let err = call_answered_with(0x01, |req| vec![0x10, req[1], 0x8f, req[2], req[3], 0x08, 0x00]);
+        assert!(err.contains("err=0x08"), "{err}");
+    }
+
+    // The keyboard's own refusal (HID++ 2.0) puts 0xff where the feature index goes
+    #[test]
+    fn a_keyboard_error_for_our_request_fails_the_call_at_once() {
+        let err = call_answered_with(0xff, |req| {
+            let mut r = vec![0u8; 20];
+            r[..6].copy_from_slice(&[0x11, req[1], 0xff, req[2], req[3], 0x02]);
+            r
+        });
+        assert!(err.contains("err=0x02"), "{err}");
+    }
+
+    /// The error from a ping that the other end answers with `reply(request)`.
+    fn call_answered_with(device_index: u8, reply: fn(&[u8; 20]) -> Vec<u8>) -> String {
+        let (mut dev, other_end) = fake_device(device_index);
+        let answering = std::thread::spawn(move || {
+            let mut req = [0u8; 20];
+            other_end.recv(&mut req).unwrap();
+            other_end.send(&reply(&req)).unwrap();
+            other_end // stays open until the call has returned
+        });
+        let err = dev.hidpp_call(0x00, 0x10, &[0, 0, 0]).unwrap_err();
+        drop(answering.join().unwrap());
+        err.to_string()
     }
 
     /// A stand-in for /sys/class/hidraw: each node's `device` is a symlink to
