@@ -27,7 +27,7 @@ These come from one user's report ([#1](https://github.com/csutcliff/gkeys-rs/is
 
 | Keyboard | USB ID | G-Keys | Notes |
 |----------|--------|--------|-------|
-| Logitech G915, wired | `046d:c33e` | 5 | Assumes the G815's interface layout |
+| Logitech G915, wired | `046d:c33e` | 5 | HID++ on USB interface 2, where OpenRGB finds it. Tried before the receiver entry, whose node stays present (and silent) while the keyboard is on its cable. |
 | Logitech G915, Lightspeed receiver | `046d:407c` | 5 | The paired keyboard's own hidraw node (driver `logitech-hidpp-device`), not the receiver's `046d:c547`. HID++ device indices 1 to 6 are tried. |
 
 Host mode, which G-key events need, stops the keyboard's onboard lighting effect. The daemon draws a single static colour instead: set `rgb_color` in the config. The effect itself cannot be kept, because the keys then also type their onboard bindings (G1 types "1").

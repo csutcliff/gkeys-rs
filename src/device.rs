@@ -3,7 +3,7 @@
 use std::fs::{read_dir, read_to_string, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::io::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -38,9 +38,33 @@ pub struct Device {
 }
 
 impl Device {
-    /// Open the hidraw device of the first supported keyboard found
+    /// Open the first supported keyboard that answers
     pub fn open(wake_fd: Option<std::os::fd::RawFd>, control_fd: Option<std::os::fd::RawFd>) -> Result<Self> {
-        let (path, def) = find_hidraw_device()?;
+        let mut candidates = find_hidraw_devices(Path::new(HIDRAW_CLASS))?;
+        let Some((last_path, last_def)) = candidates.pop() else {
+            bail!(
+                "No supported keyboard found ({}). Is it connected and not claimed by another program?",
+                KEYBOARDS.iter().map(|d| d.name).collect::<Vec<_>>().join(", ")
+            );
+        };
+        // A node being there does not mean its keyboard answers: a G915's
+        // receiver node stays while the keyboard is on its cable.
+        for (path, def) in candidates {
+            match Self::open_node(path.clone(), def, wake_fd, control_fd) {
+                Ok(dev) => return Ok(dev),
+                Err(e) => log::warn!("{} ({}) not usable: {:#} - trying the next node", path.display(), def.name, e),
+            }
+        }
+        Self::open_node(last_path, last_def, wake_fd, control_fd)
+    }
+
+    /// Open one hidraw node and set its keyboard up
+    fn open_node(
+        path: PathBuf,
+        def: &'static KeyboardDef,
+        wake_fd: Option<std::os::fd::RawFd>,
+        control_fd: Option<std::os::fd::RawFd>,
+    ) -> Result<Self> {
         // Open with read+write for both receiving events and sending commands
         let file = OpenOptions::new()
             .read(true)
@@ -436,10 +460,15 @@ fn poll_read(
     Ok(true)
 }
 
-/// Find the hidraw node of the first supported keyboard that is connected,
-/// checking the USB interface where its definition names one.
-fn find_hidraw_device() -> Result<(PathBuf, &'static KeyboardDef)> {
-    for entry in read_dir("/sys/class/hidraw")? {
+/// Where the kernel lists the hidraw nodes
+const HIDRAW_CLASS: &str = "/sys/class/hidraw";
+
+/// The hidraw node of every supported keyboard that is connected, in the order
+/// to try them (`KEYBOARDS` order), checking the USB interface where a
+/// definition names one.
+fn find_hidraw_devices(class_dir: &Path) -> Result<Vec<(PathBuf, &'static KeyboardDef)>> {
+    let mut found = Vec::new();
+    for entry in read_dir(class_dir)? {
         let entry = entry?;
         let hidraw_name = entry.file_name();
         let device_path = entry.path().join("device");
@@ -457,7 +486,7 @@ fn find_hidraw_device() -> Result<(PathBuf, &'static KeyboardDef)> {
             else {
                 continue;
             };
-            for def in KEYBOARDS {
+            for (rank, def) in KEYBOARDS.iter().enumerate() {
                 if vendor != def.vendor_id as u32 || product != def.product_id as u32 {
                     continue;
                 }
@@ -468,15 +497,12 @@ fn find_hidraw_device() -> Result<(PathBuf, &'static KeyboardDef)> {
                         continue;
                     }
                 }
-                return Ok((PathBuf::from(format!("/dev/{}", hidraw_name.to_string_lossy())), def));
+                found.push((rank, PathBuf::from(format!("/dev/{}", hidraw_name.to_string_lossy())), def));
             }
         }
     }
-
-    Err(anyhow!(
-        "No supported keyboard found ({}). Is it connected and not claimed by another program?",
-        KEYBOARDS.iter().map(|d| d.name).collect::<Vec<_>>().join(", ")
-    ))
+    found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    Ok(found.into_iter().map(|(_, path, def)| (path, def)).collect())
 }
 
 #[cfg(test)]
@@ -519,5 +545,45 @@ mod tests {
     fn a_keyboard_remove_on_the_wake_fd_is_a_disconnect() {
         assert!(poll_with_wake(&[REMOVED]).0.is_err());
         assert!(poll_with_wake(&[ADDED, REMOVED]).0.is_err());
+    }
+
+    /// A stand-in for /sys/class/hidraw: each node's `device` is a symlink to
+    /// its HID device, whose path names the USB interface as sysfs does.
+    fn fake_class(test: &str, nodes: &[(&str, &str, &str)]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("gkeys-rs-test-{}-{}", std::process::id(), test));
+        let _ = std::fs::remove_dir_all(&root);
+        for (hidraw, hid_device, hid_id) in nodes {
+            let device = root.join("devices").join(hid_device);
+            std::fs::create_dir_all(&device).unwrap();
+            std::fs::write(device.join("uevent"), format!("DRIVER=hid-generic\nHID_ID={hid_id}\n")).unwrap();
+            let node = root.join("class").join(hidraw);
+            std::fs::create_dir_all(&node).unwrap();
+            std::os::unix::fs::symlink(&device, node.join("device")).unwrap();
+        }
+        root.join("class")
+    }
+
+    // Issue #1: with a G915 on its cable the receiver's node for it is still
+    // there but no longer answers, and the daemon kept opening that one. The
+    // wired keyboard's HID++ interface is 2 (the G815's is 1).
+    #[test]
+    fn a_g915_on_its_cable_is_tried_before_its_receiver_node() {
+        let class = fake_class("cable", &[
+            ("hidraw8", "usb1/1-3/1-3:1.2/0003:046D:C547.0003/0003:046D:407C.0004", "0003:0000046D:0000407C"),
+            ("hidraw7", "usb1/1-3/1-3:1.2/0003:046D:C547.0003", "0003:0000046D:0000C547"),
+            ("hidraw14", "usb1/1-2/1-2:1.0/0003:046D:C33E.0005", "0003:0000046D:0000C33E"),
+            ("hidraw15", "usb1/1-2/1-2:1.1/0003:046D:C33E.0006", "0003:0000046D:0000C33E"),
+            ("hidraw16", "usb1/1-2/1-2:1.2/0003:046D:C33E.0007", "0003:0000046D:0000C33E"),
+        ]);
+        let found: Vec<(PathBuf, &str)> =
+            find_hidraw_devices(&class).unwrap().into_iter().map(|(path, def)| (path, def.name)).collect();
+        assert_eq!(
+            found,
+            [
+                (PathBuf::from("/dev/hidraw16"), "Logitech G915 (wired)"),
+                (PathBuf::from("/dev/hidraw8"), "Logitech G915 (Lightspeed receiver)"),
+            ]
+        );
+        std::fs::remove_dir_all(class.parent().unwrap()).unwrap();
     }
 }

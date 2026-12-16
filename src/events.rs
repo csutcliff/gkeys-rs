@@ -89,8 +89,11 @@ impl Hidpp {
     };
 }
 
-/// Supported keyboards, first match wins. Only the G815 has been tested; the
-/// G915 entries come from a user's report (issue #1) and are experimental.
+/// Supported keyboards, in the order their nodes are tried when more than one
+/// is connected: a G915 on its cable still has its receiver node, which no
+/// longer answers, so wired comes before the receiver. Only the G815 has been
+/// tested; the G915 entries come from a user's report (issue #1) and are
+/// experimental.
 pub const KEYBOARDS: &[KeyboardDef] = &[
     KeyboardDef {
         name: "Logitech G815",
@@ -101,12 +104,13 @@ pub const KEYBOARDS: &[KeyboardDef] = &[
         num_gkeys: 5,
         num_mkeys: 3,
     },
-    // Assumes the same interface layout as the G815: unconfirmed.
+    // Interface 2 is where OpenRGB finds this keyboard's HID++ reports (the
+    // G815's are on 1); not confirmed on hardware.
     KeyboardDef {
         name: "Logitech G915 (wired)",
         vendor_id: 0x046d,
         product_id: 0xc33e,
-        interface: Some(1),
+        interface: Some(2),
         device_indices: &[DIRECT_INDEX],
         num_gkeys: 5,
         num_mkeys: 3,
