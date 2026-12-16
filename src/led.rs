@@ -35,7 +35,7 @@ pub enum LedCommand {
     QuickFlashMr { count: u8 },
     /// Set entire keyboard to a single color
     SetFullKeyboardColor { r: u8, g: u8, b: u8 },
-    /// Restore G-keys to configured color (or turn off if None)
+    /// Restore G-keys to configured color (None: no rgb_color, so nothing is written)
     RestoreGKeysColor { color: Option<(u8, u8, u8)> },
     /// Shutdown the LED controller thread
     Shutdown,
@@ -60,8 +60,9 @@ pub struct LedController {
 }
 
 impl LedController {
-    /// Create a new LED controller with its own thread
-    pub fn new(device_path: PathBuf, hidpp: Hidpp) -> Result<Self> {
+    /// Create a new LED controller with its own thread. `paint_keys` is whether
+    /// the config has an `rgb_color`; without one no key colour is ever written.
+    pub fn new(device_path: PathBuf, hidpp: Hidpp, paint_keys: bool) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let mr_led_write_time = Arc::new(AtomicU64::new(0));
         let mr_time_clone = mr_led_write_time.clone();
@@ -70,7 +71,7 @@ impl LedController {
         let thread = thread::Builder::new()
             .name("led-controller".into())
             .spawn(move || {
-                if let Err(e) = led_worker(path_clone, hidpp, rx, mr_time_clone) {
+                if let Err(e) = led_worker(path_clone, hidpp, paint_keys, rx, mr_time_clone) {
                     log::error!("LED worker error: {}", e);
                 }
             })
@@ -149,7 +150,7 @@ impl LedController {
         self.send(LedCommand::SetFullKeyboardColor { r, g, b });
     }
 
-    /// Restore G-keys to configured color (or turn off if None)
+    /// Restore G-keys to configured color (None: no rgb_color, so nothing is written)
     pub fn restore_gkeys_color(&self, color: Option<(u8, u8, u8)>) {
         self.send(LedCommand::RestoreGKeysColor { color });
     }
@@ -177,6 +178,7 @@ fn current_time_ms() -> u64 {
 fn led_worker(
     device_path: PathBuf,
     hidpp: Hidpp,
+    paint_keys: bool,
     rx: Receiver<LedCommand>,
     mr_led_write_time: Arc<AtomicU64>,
 ) -> Result<()> {
@@ -196,9 +198,12 @@ fn led_worker(
         write_raw(file, &data, out);
     };
     // A keyboard without the lighting features gets no colour commands, rather
-    // than a report that lands on whatever feature has that index.
+    // than a report that lands on whatever feature has that index. Nor does one
+    // with no rgb_color in the config: a key's colour cannot be read back, so
+    // once painted there would be nothing to restore it to but black.
+    let rgb = hidpp.rgb.filter(|_| paint_keys);
     let write_rgb = |file: &mut std::fs::File, cmds: &dyn Fn(&RgbIdx) -> Vec<[u8; 20]>, out: &mut WriteState| {
-        if let Some(rgb) = hidpp.rgb {
+        if let Some(rgb) = rgb {
             for cmd in cmds(&rgb) {
                 write_report(file, &cmd, out);
             }
@@ -405,7 +410,7 @@ mod tests {
         for c in commands {
             tx.send(c).unwrap();
         }
-        led_worker(PathBuf::from("/dev/full"), Hidpp::G815, rx, Arc::new(AtomicU64::new(0))).unwrap();
+        led_worker(PathBuf::from("/dev/full"), Hidpp::G815, true, rx, Arc::new(AtomicU64::new(0))).unwrap();
         WARNINGS.with(|w| w.borrow().clone())
     }
 
@@ -414,6 +419,43 @@ mod tests {
     #[test]
     fn a_failed_write_while_shutting_down_is_not_a_warning() {
         assert_eq!(warnings_from(vec![LedCommand::Shutdown]), Vec::<String>::new());
+    }
+
+    /// Run the worker over a plain file and return the reports it wrote.
+    fn reports_from(paint_keys: bool, commands: Vec<LedCommand>) -> Vec<Vec<u8>> {
+        let path = std::env::temp_dir().join(format!("gkeys-rs-led-{}-{paint_keys}", std::process::id()));
+        std::fs::write(&path, b"").unwrap();
+        let (tx, rx) = mpsc::channel();
+        for c in commands {
+            tx.send(c).unwrap();
+        }
+        led_worker(path.clone(), Hidpp::G815, paint_keys, rx, Arc::new(AtomicU64::new(0))).unwrap();
+        let written = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        written.chunks(20).map(<[u8]>::to_vec).collect()
+    }
+
+    // Issue #1: a G915 lit from elsewhere (no rgb_color) lost its G-key lights,
+    // because the daemon painted them and then wrote black. The keyboard cannot
+    // be asked what colour a key has, so there is nothing to put back.
+    #[test]
+    fn without_rgb_color_no_key_colour_is_written() {
+        let per_key = Hidpp::G815.rgb.unwrap().per_key;
+        let recording_then_exit = || {
+            vec![
+                LedCommand::SetAllGKeysLed { r: 255, g: 255, b: 255 },
+                LedCommand::SetGKeysRecording { selected_gkey: 2 },
+                LedCommand::RestoreGKeysColor { color: None },
+                LedCommand::SetMrLed(true),
+                LedCommand::Shutdown,
+            ]
+        };
+        let written = reports_from(false, recording_then_exit());
+        assert!(written.iter().all(|r| r[2] != per_key), "{written:02x?}");
+        // The MR LED is not a key colour: it still shows the recording state
+        assert!(written.iter().any(|r| r[2] == Hidpp::G815.mr.unwrap()), "{written:02x?}");
+        // With rgb_color the same commands paint the G-keys as before
+        assert!(reports_from(true, recording_then_exit()).iter().any(|r| r[2] == per_key));
     }
 
     #[test]

@@ -171,6 +171,8 @@ Record key sequences directly on the keyboard without editing the config file.
 | Recording | Flashing | Selected key red, others off |
 | Save successful | Quick flash (4x) | Return to normal |
 
+The G-key colours are only used when `rgb_color` is set. The keyboard cannot be asked what colour a key currently has, so without `rgb_color` there would be nothing to restore the G-keys to afterwards: the daemon then leaves every key colour alone and the MR LED alone shows the state.
+
 ### Notes
 
 - Recorded macros are saved as `sequence` type (e.g., `"do": "h, e, l, l, o"`)

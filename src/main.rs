@@ -65,9 +65,6 @@ fn main() -> Result<()> {
     // Current profile (preserved across reconnections)
     let mut current_profile = String::from("MEMORY_1");
 
-    // LED controller (created per device connection)
-    let mut led_controller: Option<LedController>;
-
     // Setup signal handling for clean shutdown
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();
@@ -150,7 +147,7 @@ fn main() -> Result<()> {
         };
 
         // Create LED controller for this device
-        let led_ctrl = match LedController::new(device.path().clone(), device.hidpp()) {
+        let led_ctrl = match LedController::new(device.path().clone(), device.hidpp(), config.rgb_color.is_some()) {
             Ok(ctrl) => ctrl,
             Err(e) => {
                 log::error!("Failed to create LED controller: {}", e);
@@ -167,8 +164,10 @@ fn main() -> Result<()> {
                 continue;
             }
         };
-        led_controller = Some(led_ctrl);
-        let led = led_controller.as_ref().unwrap();
+        // Dropped at the end of this pass, so its LED-off writes go out before
+        // the next open. A receiver's node outlives a reconnect, and a handle
+        // closed after the new setup would switch the new one's LEDs off.
+        let led = &led_ctrl;
 
         // Set profile LED to match current state
         let profile_num = current_profile
@@ -535,7 +534,7 @@ fn handle_recording_action(action: RecordingAction, config: &mut Config, led: &L
         } => {
             // Quick flash MR LED (handled by LED thread)
             led.quick_flash_mr(MR_QUICK_FLASH_COUNT);
-            // Restore G-key LEDs to configured color (or off if not set)
+            // Restore G-key LEDs to configured color (never painted if not set)
             let gkey_color = config.rgb_color.as_ref().map(|c| (c.r, c.g, c.b));
             led.restore_gkeys_color(gkey_color);
 
