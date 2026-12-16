@@ -246,7 +246,7 @@ impl Device {
                 bail!("HID++ response timeout for feature 0x{:02x} fn 0x{:02x}", feature_idx, function);
             }
             let mut resp = [0u8; 20];
-            if !poll_read(self.file.as_raw_fd(), None, None, &mut resp, remaining)? {
+            if !poll_read(self.file.as_raw_fd(), None, None, &mut resp, remaining, &|| true)? {
                 continue;
             }
             // HID++ 2.0 error: header 0x11 0xff then feature_idx=0xff, the
@@ -340,17 +340,14 @@ impl Device {
     ///   the caller to pick up. The caller should re-check that channel and
     ///   then call this again.
     pub fn read_event_blocking(&mut self) -> Result<Option<Event>> {
-        let mut buf = [0u8; 20];
-        if !poll_read(self.file.as_raw_fd(), self.wake_fd, self.control_fd, &mut buf, Duration::MAX)? {
-            return Ok(None);
-        }
-        Ok(parse_report(&buf, &self.hidpp))
+        self.read_event_timeout(Duration::MAX)
     }
 
     /// Read and parse a HID event with specified timeout
     pub fn read_event_timeout(&mut self, timeout: Duration) -> Result<Option<Event>> {
         let mut buf = [0u8; 20];
-        if !poll_read(self.file.as_raw_fd(), self.wake_fd, self.control_fd, &mut buf, timeout)? {
+        let path = &self.path;
+        if !poll_read(self.file.as_raw_fd(), self.wake_fd, self.control_fd, &mut buf, timeout, &|| is_preferred(path))? {
             return Ok(None);
         }
         Ok(parse_report(&buf, &self.hidpp))
@@ -369,14 +366,16 @@ fn fmt_index(idx: Option<u8>) -> String {
 ///   no HID data to report either way; on an infinite timeout, reaching
 ///   `Ok(false)` means the control fd fired, since the timeout itself can't
 ///   expire)
-/// - `Err(_)` if the wake fd fired (disconnect), the device EOFed, or a
-///   real I/O error occurred
+/// - `Err(_)` if the wake fd fired and `still_preferred` says the open node is
+///   no longer the one to use (disconnect), the device EOFed, or a real I/O
+///   error occurred
 fn poll_read(
     dev_fd: std::os::fd::RawFd,
     wake_fd: Option<std::os::fd::RawFd>,
     control_fd: Option<std::os::fd::RawFd>,
     buf: &mut [u8; 20],
     timeout: Duration,
+    still_preferred: &dyn Fn() -> bool,
 ) -> Result<bool> {
     let mut pfds = [
         libc::pollfd { fd: dev_fd, events: libc::POLLIN, revents: 0 },
@@ -421,12 +420,15 @@ fn poll_read(
         return Ok(false);
     }
 
-    // Wake fd fired: a remove means disconnect, and the caller reconnects. A
-    // keyboard add alone is the G815's other hidraw node arriving after this
-    // one opened; consume it and carry on.
+    // Wake fd fired: one of a supported keyboard's hidraw nodes came or went.
+    // The caller reconnects only if that changed which node to be on: this one
+    // has gone, or one that is tried before it has appeared (a G915 put on its
+    // cable). Otherwise it was another node of the same keyboard, such as the
+    // G815's second one arriving after this one opened, or a cable's other
+    // nodes going after the receiver's was reopened; consume it and carry on.
     if wake_fd.is_some()
         && pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
-        && crate::udev_watcher::drain_wake(pfds[1].fd)
+        && (crate::udev_watcher::drain_wake(pfds[1].fd) || !still_preferred())
     {
         bail!("wake fd signalled disconnect");
     }
@@ -462,6 +464,14 @@ fn poll_read(
 
 /// Where the kernel lists the hidraw nodes
 const HIDRAW_CLASS: &str = "/sys/class/hidraw";
+
+/// True while `path` is still the node `Device::open` would try first.
+// shortcut: a node opened because an earlier one did not answer is never the
+// first, so each later hotplug of a keyboard node reopens it; remember which
+// nodes failed if that turns out to happen.
+fn is_preferred(path: &Path) -> bool {
+    find_hidraw_devices(Path::new(HIDRAW_CLASS)).is_ok_and(|found| found.first().is_some_and(|(p, _)| p == path))
+}
 
 /// The hidraw node of every supported keyboard that is connected, in the order
 /// to try them (`KEYBOARDS` order), checking the USB interface where a
@@ -508,7 +518,6 @@ fn find_hidraw_devices(class_dir: &Path) -> Result<Vec<(PathBuf, &'static Keyboa
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::udev_watcher::{ADDED, REMOVED};
     use std::os::fd::{AsRawFd, FromRawFd};
 
     fn pipe() -> (File, File) {
@@ -517,12 +526,14 @@ mod tests {
         unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
     }
 
-    fn poll_with_wake(bytes: &[u8]) -> (Result<bool>, File) {
+    /// Poll with udev wakes pending. `still_preferred` is what a fresh look at
+    /// the hidraw nodes would say about the open one.
+    fn poll_with_wake(still_preferred: bool) -> (Result<bool>, File) {
         let (dev_r, _dev_w) = pipe();
         let (wake_r, mut wake_w) = pipe();
-        wake_w.write_all(bytes).unwrap();
+        wake_w.write_all(&[1, 1]).unwrap();
         let mut buf = [0u8; 20];
-        let got = poll_read(dev_r.as_raw_fd(), Some(wake_r.as_raw_fd()), None, &mut buf, Duration::from_millis(100));
+        let got = poll_read(dev_r.as_raw_fd(), Some(wake_r.as_raw_fd()), None, &mut buf, Duration::from_millis(100), &|| still_preferred);
         (got, wake_r)
     }
 
@@ -532,19 +543,32 @@ mod tests {
         unsafe { libc::poll(&mut pfd, 1, 0) > 0 && pfd.revents & libc::POLLIN != 0 }
     }
 
-    // The G815 has two hidraw nodes, so its own return sends two adds, the
-    // second often after the daemon has already opened the first.
+    // The G815's second hidraw node arrives after the daemon has opened the
+    // first. Issue #1: a G915 coming off its cable takes three nodes with it,
+    // the last two after the daemon is already back on the receiver's node,
+    // and each of those used to start the whole setup again.
     #[test]
-    fn a_keyboard_add_on_the_wake_fd_is_not_a_disconnect() {
-        let (got, wake_r) = poll_with_wake(&[ADDED, ADDED]);
+    fn a_wake_that_leaves_the_open_node_preferred_is_not_a_disconnect() {
+        let (got, wake_r) = poll_with_wake(true);
         assert!(matches!(got, Ok(false)), "got {got:?}");
-        assert!(!pending(&wake_r), "the add bytes were left in the pipe, so a blocking read would spin");
+        assert!(!pending(&wake_r), "the wake bytes were left in the pipe, so a blocking read would spin");
+    }
+
+    // The open node has gone, or (issue #1) a G915 on its receiver was put on
+    // its cable, where it stops answering the receiver.
+    #[test]
+    fn a_wake_after_which_another_node_is_preferred_is_a_disconnect() {
+        assert!(poll_with_wake(false).0.is_err());
     }
 
     #[test]
-    fn a_keyboard_remove_on_the_wake_fd_is_a_disconnect() {
-        assert!(poll_with_wake(&[REMOVED]).0.is_err());
-        assert!(poll_with_wake(&[ADDED, REMOVED]).0.is_err());
+    fn a_dead_udev_watcher_is_a_disconnect() {
+        let (dev_r, _dev_w) = pipe();
+        let (wake_r, wake_w) = pipe();
+        drop(wake_w);
+        let mut buf = [0u8; 20];
+        let got = poll_read(dev_r.as_raw_fd(), Some(wake_r.as_raw_fd()), None, &mut buf, Duration::from_millis(100), &|| true);
+        assert!(got.is_err(), "got {got:?}");
     }
 
     /// A stand-in for /sys/class/hidraw: each node's `device` is a symlink to

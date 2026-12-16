@@ -15,11 +15,6 @@ use udev::{EventType, MonitorBuilder};
 
 use crate::events::KEYBOARDS;
 
-/// What the watcher writes to the wake pipe. A remove means the open device
-/// is gone; an add only means it is worth trying to open one now.
-pub const REMOVED: u8 = 1;
-pub const ADDED: u8 = 2;
-
 pub struct UdevWatcher {
     wake_rx: OwnedFd,
     // Thread joins implicitly when the process exits; no explicit join needed.
@@ -57,12 +52,11 @@ impl UdevWatcher {
     }
 }
 
-/// Read every pending byte from a wake pipe without blocking. True if any of
-/// them was a remove, or the watcher thread has gone (the pipe hung up), which
-/// was always treated as a disconnect.
+/// Read every pending byte from a wake pipe without blocking. True if the
+/// watcher thread has gone (the pipe hung up), which was always treated as a
+/// disconnect.
 pub fn drain_wake(fd: RawFd) -> bool {
     let mut buf = [0u8; 64];
-    let mut removed = false;
     loop {
         // Non-blocking peek via poll(0) then read
         let mut pfd = libc::pollfd {
@@ -72,7 +66,7 @@ pub fn drain_wake(fd: RawFd) -> bool {
         };
         let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
         if ret <= 0 {
-            return removed;
+            return false;
         }
         if pfd.revents & libc::POLLIN == 0 {
             return true; // POLLHUP/POLLERR with nothing left to read
@@ -82,9 +76,8 @@ pub fn drain_wake(fd: RawFd) -> bool {
             return true;
         }
         if n < 0 {
-            return removed;
+            return false;
         }
-        removed |= buf[..n as usize].iter().any(|&b| b != ADDED);
     }
 }
 
@@ -141,9 +134,9 @@ fn run_watcher(tx_fd: OwnedFd) -> Result<()> {
         }
 
         for event in monitor.iter() {
-            let Some(byte) = wake_byte(event.event_type()) else {
+            if !wakes(event.event_type()) {
                 continue;
-            };
+            }
             if !targets.iter().any(|(vendor, product)| event_matches_keyboard(&event, vendor, product)) {
                 continue;
             }
@@ -153,19 +146,15 @@ fn run_watcher(tx_fd: OwnedFd) -> Result<()> {
                 event.event_type(),
                 event.sysname().to_string_lossy()
             );
-            // A connected device treats only REMOVED as a disconnect; either
-            // byte cuts short a reconnect backoff.
-            let _ = tx.write_all(&[byte]);
+            // The byte only wakes the main loop, which looks at the nodes
+            // itself to see whether the one it has open is still the one to use.
+            let _ = tx.write_all(&[1]);
         }
     }
 }
 
-fn wake_byte(event_type: EventType) -> Option<u8> {
-    match event_type {
-        EventType::Add => Some(ADDED),
-        EventType::Remove => Some(REMOVED),
-        _ => None,
-    }
+fn wakes(event_type: EventType) -> bool {
+    matches!(event_type, EventType::Add | EventType::Remove)
 }
 
 fn event_matches_keyboard(event: &udev::Event, vendor: &str, product: &str) -> bool {
@@ -193,10 +182,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adds_and_removes_get_their_own_byte_and_nothing_else_wakes() {
-        assert_eq!(wake_byte(EventType::Add), Some(ADDED));
-        assert_eq!(wake_byte(EventType::Remove), Some(REMOVED));
-        assert_eq!(wake_byte(EventType::Change), None);
-        assert_eq!(wake_byte(EventType::Bind), None);
+    fn only_adds_and_removes_wake() {
+        assert!(wakes(EventType::Add));
+        assert!(wakes(EventType::Remove));
+        assert!(!wakes(EventType::Change));
+        assert!(!wakes(EventType::Bind));
     }
 }
