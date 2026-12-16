@@ -35,6 +35,10 @@ pub struct Device {
     control_fd: Option<std::os::fd::RawFd>,
     /// Feature indices looked up by `initialize_gkeys`
     hidpp: Hidpp,
+    /// Nodes tried before this one at open that did not answer. A udev wake
+    /// does not send the daemon back to them; one that goes away is forgotten,
+    /// so it is tried again if it returns.
+    skipped: Vec<PathBuf>,
 }
 
 impl Device {
@@ -49,13 +53,17 @@ impl Device {
         };
         // A node being there does not mean its keyboard answers: a G915's
         // receiver node stays while the keyboard is on its cable.
+        let mut skipped = Vec::new();
         for (path, def) in candidates {
             match Self::open_node(path.clone(), def, wake_fd, control_fd) {
-                Ok(dev) => return Ok(dev),
-                Err(e) => log::warn!("{} ({}) not usable: {:#} - trying the next node", path.display(), def.name, e),
+                Ok(dev) => return Ok(Self { skipped, ..dev }),
+                Err(e) => {
+                    log::warn!("{} ({}) not usable: {:#} - trying the next node", path.display(), def.name, e);
+                    skipped.push(path);
+                }
             }
         }
-        Self::open_node(last_path, last_def, wake_fd, control_fd)
+        Ok(Self { skipped, ..Self::open_node(last_path, last_def, wake_fd, control_fd)? })
     }
 
     /// Open one hidraw node and set its keyboard up
@@ -73,7 +81,7 @@ impl Device {
             .with_context(|| format!("Failed to open {}", path.display()))?;
         log::info!("Opened device: {} ({})", path.display(), def.name);
 
-        let mut dev = Self { file, path, def, wake_fd, control_fd, hidpp: Hidpp::default() };
+        let mut dev = Self { file, path, def, wake_fd, control_fd, hidpp: Hidpp::default(), skipped: Vec::new() };
 
         // Retry the full init sequence. On a KVM-mediated reconnect the
         // keyboard firmware is sometimes not yet responsive to HID++, and
@@ -246,7 +254,7 @@ impl Device {
                 bail!("HID++ response timeout for feature 0x{:02x} fn 0x{:02x}", feature_idx, function);
             }
             let mut resp = [0u8; 20];
-            if !poll_read(self.file.as_raw_fd(), None, None, &mut resp, remaining, &|| true)? {
+            if !poll_read(self.file.as_raw_fd(), None, None, &mut resp, remaining, &mut || true)? {
                 continue;
             }
             // HID++ 2.0 error: header 0x11 0xff then feature_idx=0xff, the
@@ -346,8 +354,9 @@ impl Device {
     /// Read and parse a HID event with specified timeout
     pub fn read_event_timeout(&mut self, timeout: Duration) -> Result<Option<Event>> {
         let mut buf = [0u8; 20];
-        let path = &self.path;
-        if !poll_read(self.file.as_raw_fd(), self.wake_fd, self.control_fd, &mut buf, timeout, &|| is_preferred(path))? {
+        let (path, skipped) = (&self.path, &mut self.skipped);
+        let mut still_preferred = || is_preferred(path, skipped, &present_nodes());
+        if !poll_read(self.file.as_raw_fd(), self.wake_fd, self.control_fd, &mut buf, timeout, &mut still_preferred)? {
             return Ok(None);
         }
         Ok(parse_report(&buf, &self.hidpp))
@@ -375,7 +384,7 @@ fn poll_read(
     control_fd: Option<std::os::fd::RawFd>,
     buf: &mut [u8; 20],
     timeout: Duration,
-    still_preferred: &dyn Fn() -> bool,
+    still_preferred: &mut dyn FnMut() -> bool,
 ) -> Result<bool> {
     let mut pfds = [
         libc::pollfd { fd: dev_fd, events: libc::POLLIN, revents: 0 },
@@ -465,12 +474,20 @@ fn poll_read(
 /// Where the kernel lists the hidraw nodes
 const HIDRAW_CLASS: &str = "/sys/class/hidraw";
 
-/// True while `path` is still the node `Device::open` would try first.
-// shortcut: a node opened because an earlier one did not answer is never the
-// first, so each later hotplug of a keyboard node reopens it; remember which
-// nodes failed if that turns out to happen.
-fn is_preferred(path: &Path) -> bool {
-    find_hidraw_devices(Path::new(HIDRAW_CLASS)).is_ok_and(|found| found.first().is_some_and(|(p, _)| p == path))
+/// The nodes `Device::open` would try now, in order; none if they cannot be listed.
+fn present_nodes() -> Vec<PathBuf> {
+    find_hidraw_devices(Path::new(HIDRAW_CLASS))
+        .map(|found| found.into_iter().map(|(path, _)| path).collect())
+        .unwrap_or_default()
+}
+
+/// True while `open` is still the node to be on, given the nodes `present`
+/// now: the first of them that has not already failed to answer.
+fn is_preferred(open: &Path, skipped: &mut Vec<PathBuf>, present: &[PathBuf]) -> bool {
+    // A skipped node that has gone is forgotten: back again it is a fresh
+    // connection and worth another try.
+    skipped.retain(|p| present.contains(p));
+    present.iter().find(|p| !skipped.contains(p)).is_some_and(|p| p == open)
 }
 
 /// The hidraw node of every supported keyboard that is connected, in the order
@@ -533,7 +550,7 @@ mod tests {
         let (wake_r, mut wake_w) = pipe();
         wake_w.write_all(&[1, 1]).unwrap();
         let mut buf = [0u8; 20];
-        let got = poll_read(dev_r.as_raw_fd(), Some(wake_r.as_raw_fd()), None, &mut buf, Duration::from_millis(100), &|| still_preferred);
+        let got = poll_read(dev_r.as_raw_fd(), Some(wake_r.as_raw_fd()), None, &mut buf, Duration::from_millis(100), &mut || still_preferred);
         (got, wake_r)
     }
 
@@ -567,8 +584,38 @@ mod tests {
         let (wake_r, wake_w) = pipe();
         drop(wake_w);
         let mut buf = [0u8; 20];
-        let got = poll_read(dev_r.as_raw_fd(), Some(wake_r.as_raw_fd()), None, &mut buf, Duration::from_millis(100), &|| true);
+        let got = poll_read(dev_r.as_raw_fd(), Some(wake_r.as_raw_fd()), None, &mut buf, Duration::from_millis(100), &mut || true);
         assert!(got.is_err(), "got {got:?}");
+    }
+
+    fn nodes(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(|n| PathBuf::from(format!("/dev/{n}"))).collect()
+    }
+
+    // A node opened because an earlier one did not answer was never the first
+    // candidate, so every later hotplug of a keyboard node reopened it, after
+    // ten seconds of pinging the dead one again.
+    #[test]
+    fn a_node_that_did_not_answer_does_not_pull_the_daemon_back() {
+        let mut skipped = nodes(&["hidraw16"]);
+        assert!(is_preferred(Path::new("/dev/hidraw8"), &mut skipped, &nodes(&["hidraw16", "hidraw8"])));
+    }
+
+    #[test]
+    fn a_skipped_node_that_went_away_is_tried_again_when_it_returns() {
+        let mut skipped = nodes(&["hidraw16"]);
+        let open = Path::new("/dev/hidraw8");
+        assert!(is_preferred(open, &mut skipped, &nodes(&["hidraw8"])));
+        assert!(!is_preferred(open, &mut skipped, &nodes(&["hidraw16", "hidraw8"])));
+    }
+
+    #[test]
+    fn the_open_node_going_or_an_earlier_one_arriving_is_a_change() {
+        let open = Path::new("/dev/hidraw8");
+        assert!(is_preferred(open, &mut Vec::new(), &nodes(&["hidraw8"])));
+        assert!(!is_preferred(open, &mut Vec::new(), &nodes(&[])));
+        assert!(!is_preferred(open, &mut nodes(&["hidraw16"]), &nodes(&["hidraw16"])));
+        assert!(!is_preferred(open, &mut Vec::new(), &nodes(&["hidraw16", "hidraw8"])));
     }
 
     /// A stand-in for /sys/class/hidraw: each node's `device` is a symlink to
